@@ -389,23 +389,23 @@ fn mixer_loop(
         while let Ok(event) = events_rx.try_recv() {
             match event {
                 AudioEvent::Frame { user_id, packet } => {
-                    if !slots.contains_key(&user_id) {
-                        let decoder = match codec::new_decode_codec() {
-                            Ok(decoder) => decoder,
-                            Err(e) => {
-                                eprintln!("декодировщик не запущен: {e}");
-                                return;
+                    // Слот участника создаётся по первому кадру; если
+                    // декодировщик не запустился, поток завершается.
+                    let slot = match slots.entry(user_id) {
+                        std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(vacant) => {
+                            match codec::new_decode_codec() {
+                                Ok(decoder) => vacant.insert(PeerSlot {
+                                    decoder,
+                                    jitter: JitterBuffer::new(),
+                                }),
+                                Err(e) => {
+                                    eprintln!("декодировщик не запущен: {e}");
+                                    return;
+                                }
                             }
-                        };
-                        slots.insert(
-                            user_id,
-                            PeerSlot {
-                                decoder,
-                                jitter: JitterBuffer::new(),
-                            },
-                        );
-                    }
-                    let slot = slots.get_mut(&user_id).expect("вставленный слот");
+                        }
+                    };
                     match slot.decoder.decode(&packet, &mut decode_buf) {
                         Ok(samples) if samples == FRAME_SAMPLES => {
                             slot.jitter.push(decode_buf[..samples].to_vec());

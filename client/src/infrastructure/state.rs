@@ -1,0 +1,302 @@
+//! Разделяемое состояние клиента и снимок для отрисовки.
+//!
+//! [`AppState`] — внутреннее состояние: его меняет сетевой поток и оно
+//! содержит токен сессии. [`ClientSnapshot`] — снимок без секретов:
+//! UI и представления получают только его, поэтому пароль и токен
+//! физически не могут попасть в отрисовку. Токен для переподключения
+//! читает сетевой поток через [`StateStore::read`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use protocol::{RoomInfo, RoomMember};
+use serde::Serialize;
+
+use super::clock::Clock;
+
+/// Хук перерисовки UI: сетевой поток просит окно перерисоваться
+/// после изменения состояния.
+pub type RepaintHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Интервал «говорит» для подсветки в UI: мс с момента последнего кадра.
+pub const SPEAKING_WINDOW_MS: u64 = 1_000;
+
+/// Команда из UI в сетевой поток.
+#[derive(Debug)]
+pub enum UiCommand {
+    /// Подключиться и аутентифицироваться паролем.
+    Connect {
+        server: String,
+        username: String,
+        password: String,
+        register: bool,
+    },
+    /// Переподключиться по токену сессии. Токен и адрес берутся
+    /// из внутреннего состояния: UI их не знает.
+    Reconnect,
+    /// Переключить mute (клиент перестаёт передавать).
+    SetMuted(bool),
+    CreateRoom {
+        name: String,
+    },
+    JoinRoom {
+        code: String,
+    },
+    LeaveRoom,
+    Logout,
+}
+
+/// Кто вошёл.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Identity {
+    pub user_id: u64,
+    pub username: String,
+}
+
+/// Текущая комната: данные протокола и участники.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ActiveRoom {
+    pub info: RoomInfo,
+    pub members: Vec<RoomMember>,
+}
+
+/// Внутреннее состояние. Меняет сетевой поток, UI читает только
+/// через [`ClientSnapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct AppState {
+    /// Соединение установлено и аутентифицировано.
+    pub connected: bool,
+    pub identity: Option<Identity>,
+    /// Адрес последней сессии (для переподключения).
+    pub server: String,
+    /// Токен текущей сессии (для переподключения после обрыва).
+    /// Внутреннее поле: в снимок не попадает.
+    pub token: Option<String>,
+    pub room: Option<ActiveRoom>,
+    pub muted: bool,
+    /// Статусная строка для пользователя.
+    pub status: String,
+    /// Последняя ошибка сервера (человекочитаемо).
+    pub error: Option<String>,
+    /// Когда каждый участник говорил недавно (мс из [`Clock`]),
+    /// для подсветки «кто говорит».
+    pub speaking: HashMap<u64, u64>,
+}
+
+impl AppState {
+    /// Экран, который должен показать UI.
+    pub fn screen(&self) -> Screen {
+        match (&self.identity, &self.room) {
+            (None, _) => Screen::Auth,
+            (Some(_), None) => Screen::Lobby,
+            (Some(_), Some(_)) => Screen::Room,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Screen {
+    Auth,
+    Lobby,
+    Room,
+}
+
+/// Снимок состояния для отрисовки кадра: без пароля и токена.
+/// Serialize — только для тестов и отладки.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClientSnapshot {
+    pub screen: Screen,
+    pub connected: bool,
+    /// Можно ли показать «Переподключиться»: есть личность и токен,
+    /// соединения нет.
+    pub can_reconnect: bool,
+    pub identity: Option<Identity>,
+    pub room: Option<ActiveRoom>,
+    pub muted: bool,
+    pub status: String,
+    pub error: Option<String>,
+    /// Участников, которые говорят прямо сейчас (окно подсветки).
+    pub speaking: HashSet<u64>,
+}
+
+/// Разделяемое состояние с хук перерисовки и часами.
+///
+/// Сетевой поток меняет состояние через [`update`](StateStore::update)
+/// (перерисовка запрашивается автоматически), UI читает снимок через
+/// [`snapshot`](StateStore::snapshot).
+pub struct StateStore {
+    inner: Arc<Mutex<AppState>>,
+    clock: Arc<dyn Clock>,
+    repaint: RepaintHook,
+}
+
+impl StateStore {
+    pub fn new(app: AppState, clock: Arc<dyn Clock>, repaint: RepaintHook) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(app)),
+            clock,
+            repaint,
+        }
+    }
+
+    /// Прочитать внутреннее состояние (в том числе токен — только
+    /// для сетевого потока).
+    pub fn read<T>(&self, f: impl FnOnce(&AppState) -> T) -> T {
+        let st = self.inner.lock().expect("state lock");
+        f(&st)
+    }
+
+    /// Текущее время источника клиента (мс): метки «говорит».
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// Изменить внутреннее состояние и запросить перерисовку.
+    /// Блокировка не удерживается во время хука перерисовки.
+    pub fn update(&self, f: impl FnOnce(&mut AppState)) {
+        {
+            let mut st = self.inner.lock().expect("state lock");
+            f(&mut st);
+        }
+        (self.repaint)();
+    }
+
+    /// Снимок для отрисовки: без пароля и токена, подсветка «говорит»
+    /// отфильтрована по текущему времени.
+    pub fn snapshot(&self) -> ClientSnapshot {
+        let st = self.inner.lock().expect("state lock");
+        let now = self.clock.now_ms();
+        ClientSnapshot {
+            screen: st.screen(),
+            connected: st.connected,
+            can_reconnect: st.identity.is_some() && !st.connected && st.token.is_some(),
+            identity: st.identity.clone(),
+            room: st.room.clone(),
+            muted: st.muted,
+            status: st.status.clone(),
+            error: st.error.clone(),
+            speaking: st
+                .speaking
+                .iter()
+                .filter(|(_, ts)| now.saturating_sub(**ts) < SPEAKING_WINDOW_MS)
+                .map(|(id, _)| *id)
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Часы с управляемым временем.
+    struct FakeClock(AtomicU64);
+
+    impl FakeClock {
+        fn new(start: u64) -> Self {
+            Self(AtomicU64::new(start))
+        }
+        fn set(&self, ms: u64) {
+            self.0.store(ms, Ordering::Relaxed);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    fn store(clock: Arc<dyn Clock>) -> (Arc<StateStore>, Arc<AtomicU64>) {
+        let repaints = Arc::new(AtomicU64::new(0));
+        let hook: RepaintHook = {
+            let repaints = Arc::clone(&repaints);
+            Arc::new(move || {
+                repaints.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        (
+            Arc::new(StateStore::new(AppState::default(), clock, hook)),
+            repaints,
+        )
+    }
+
+    #[test]
+    fn update_requests_repaint() {
+        let (store, repaints) = store(Arc::new(FakeClock::new(0)));
+        store.update(|st| st.status = "изменение".into());
+        assert_eq!(repaints.load(Ordering::Relaxed), 1);
+        assert_eq!(store.read(|st| st.status.clone()), "изменение");
+    }
+
+    #[test]
+    fn snapshot_has_no_secrets() {
+        let (store, _) = store(Arc::new(FakeClock::new(0)));
+        store.update(|st| {
+            st.token = Some("секретный-токен".into());
+            st.identity = Some(Identity {
+                user_id: 1,
+                username: "anya".into(),
+            });
+            st.connected = false;
+        });
+        let snapshot = store.snapshot();
+        // Токен есть внутри, но в снимке его нет; кнопка переподключения
+        // доступна по флагу.
+        assert!(snapshot.can_reconnect);
+        assert_eq!(
+            snapshot.identity.as_ref().map(|id| id.username.as_str()),
+            Some("anya")
+        );
+        let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(!serialized.contains("секретный-токен"));
+    }
+
+    #[test]
+    fn screen_follows_identity_and_room() {
+        let (store, _) = store(Arc::new(FakeClock::new(0)));
+        assert_eq!(store.snapshot().screen, Screen::Auth);
+        store.update(|st| {
+            st.identity = Some(Identity {
+                user_id: 1,
+                username: "anya".into(),
+            });
+        });
+        assert_eq!(store.snapshot().screen, Screen::Lobby);
+        store.update(|st| {
+            st.room = Some(ActiveRoom {
+                info: RoomInfo {
+                    code: "ABC123".into(),
+                    name: "Комната".into(),
+                },
+                members: vec![],
+            });
+        });
+        assert_eq!(store.snapshot().screen, Screen::Room);
+    }
+
+    #[test]
+    fn speaking_window_uses_clock() {
+        let fake = Arc::new(FakeClock::new(1_000));
+        let clock: Arc<dyn Clock> = fake.clone();
+        let (store, _) = store(clock);
+        store.update(|st| {
+            st.speaking.insert(1, 500);
+            st.speaking.insert(2, 1_500);
+        });
+
+        // now = 2000: до метки 500 прошло 1500 мс — участник 1 выпал
+        // из окна; до более свежей метки 1500 — 500 мс, участник 2 в окне.
+        fake.set(2_000);
+        let snapshot = store.snapshot();
+        assert!(snapshot.speaking.contains(&2));
+        assert!(!snapshot.speaking.contains(&1));
+
+        // now = 1400: обе метки свежее окна.
+        fake.set(1_400);
+        let snapshot = store.snapshot();
+        assert!(snapshot.speaking.contains(&1));
+        assert!(snapshot.speaking.contains(&2));
+    }
+}

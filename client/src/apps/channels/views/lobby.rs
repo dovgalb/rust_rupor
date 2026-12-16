@@ -1,0 +1,96 @@
+//! Лобби: создание/вход в комнату, переподключение, выход.
+
+use eframe::egui::{RichText, Ui};
+
+use crate::infrastructure::state::{ClientSnapshot, UiCommand};
+use crate::ui::theme;
+use crate::ui::widgets::{
+    caption, card, column, full_width_primary_button, status_area, text_field,
+};
+
+pub struct LobbyView {
+    room_name: String,
+    room_code: String,
+}
+
+impl LobbyView {
+    pub fn new() -> Self {
+        Self {
+            room_name: String::new(),
+            room_code: String::new(),
+        }
+    }
+
+    /// Нарисовать экран и вернуть намерение пользователя, если оно
+    /// сформировано. Кнопки комнаты активны только при соединении.
+    pub fn draw(&mut self, ui: &mut Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
+        let mut intent = None;
+        let username = snapshot
+            .identity
+            .as_ref()
+            .map(|id| id.username.as_str())
+            .unwrap_or("?");
+
+        column(ui, |ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("вы вошли как")
+                    .small()
+                    .color(theme::TEXT_WEAK),
+            );
+            ui.label(RichText::new(username).size(22.0).strong());
+            ui.add_space(20.0);
+
+            if !snapshot.connected {
+                ui.colored_label(theme::WARN, "Нет соединения с сервером");
+                // Токен для переподключения хранит сетевой поток;
+                // UI знает только флаг доступности.
+                if snapshot.can_reconnect && ui.button("Переподключиться").clicked()
+                {
+                    intent = Some(UiCommand::Reconnect);
+                }
+                ui.add_space(12.0);
+            }
+
+            card(ui, |ui| {
+                caption(ui, "СОЗДАТЬ КОМНАТУ");
+                text_field(ui, &mut self.room_name, "название комнаты");
+                ui.add_space(10.0);
+                if full_width_primary_button(ui, "Создать").clicked() && snapshot.connected {
+                    intent = Some(UiCommand::CreateRoom {
+                        name: self.room_name.clone(),
+                    });
+                }
+            });
+            ui.add_space(12.0);
+
+            card(ui, |ui| {
+                caption(ui, "ВОЙТИ В КОМНАТУ ПО КОДУ");
+                text_field(ui, &mut self.room_code, "код из 6 символов");
+                ui.add_space(10.0);
+                if full_width_primary_button(ui, "Войти").clicked() && snapshot.connected {
+                    intent = Some(UiCommand::JoinRoom {
+                        code: self.room_code.clone(),
+                    });
+                }
+            });
+
+            status_area(ui, snapshot);
+
+            ui.add_space(20.0);
+            if ui
+                .button(RichText::new("Выйти из системы").color(theme::TEXT_WEAK))
+                .clicked()
+            {
+                intent = Some(UiCommand::Logout);
+            }
+        });
+        intent
+    }
+}
+
+impl Default for LobbyView {
+    fn default() -> Self {
+        Self::new()
+    }
+}

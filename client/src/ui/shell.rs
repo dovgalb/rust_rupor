@@ -1,0 +1,312 @@
+//! Оболочка приложения: eframe-точка входа, снимок состояния и
+//! маршрутизация кадра к представлениям.
+//!
+//! Оболочка не содержит экранной логики: она берёт снимок из
+//! [`StateStore`], рисует активный экран через представление
+//! приложения и отправляет сформированное намерение в сетевой поток.
+
+use std::sync::Arc;
+
+use eframe::egui;
+
+use crate::apps::auth::views::AuthView;
+use crate::apps::channels::views::{LobbyView, RoomView};
+use crate::di::ClientContainer;
+use crate::infrastructure::runtime::NetHandle;
+use crate::infrastructure::state::{ClientSnapshot, Screen, StateStore, UiCommand};
+
+pub struct RuporApp {
+    state: Arc<StateStore>,
+    commands: NetHandle,
+    auth: AuthView,
+    lobby: LobbyView,
+    room: RoomView,
+}
+
+impl RuporApp {
+    /// Собрать оболочку из зависимостей контейнера.
+    pub fn new(container: ClientContainer) -> Self {
+        Self {
+            state: container.state,
+            commands: container.commands,
+            auth: AuthView::new(),
+            lobby: LobbyView::new(),
+            room: RoomView::new(),
+        }
+    }
+
+    /// Нарисовать кадр активного экрана и отправить намерение,
+    /// если пользователь что-то нажал.
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let snapshot = self.state.snapshot();
+        let intent = self.draw_screen(ui, &snapshot);
+        if let Some(cmd) = intent {
+            self.commands.send(cmd);
+        }
+    }
+
+    fn draw_screen(&mut self, ui: &mut egui::Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
+        match snapshot.screen {
+            Screen::Auth => self.auth.draw(ui, snapshot),
+            Screen::Lobby => self.lobby.draw(ui, snapshot),
+            Screen::Room => self.room.draw(ui, snapshot),
+        }
+    }
+}
+
+impl eframe::App for RuporApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // eframe 0.38 передаёт корневой Ui без фона: CentralPanel
+        // закрашивает окно в цвет темы (panel_fill = theme::BG).
+        egui::CentralPanel::default().show(ui, |ui| self.draw(ui));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::clock::Clock;
+    use protocol::{RoomInfo, RoomMember};
+
+    /// Размер окна, совпадающий с дефолтом клиента.
+    const WINDOW_WIDTH: f32 = 720.0;
+    const WINDOW_HEIGHT: f32 = 640.0;
+
+    /// Часы с фиксированным временем: тесты оболочки не зависят от времени.
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    fn test_store() -> Arc<StateStore> {
+        let repaint = Arc::new(|| {}) as crate::infrastructure::state::RepaintHook;
+        Arc::new(StateStore::new(
+            Default::default(),
+            Arc::new(FixedClock),
+            repaint,
+        ))
+    }
+
+    fn test_app() -> RuporApp {
+        RuporApp::new(ClientContainer::for_ui_tests(test_store()))
+    }
+
+    fn window_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(WINDOW_WIDTH, WINDOW_HEIGHT),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Отрисовать кадр приложения; вернуть, был ли нарисован хоть что-то.
+    /// Дельты текстур не нужны тесту: очищаем, чтобы деструктор не паниковал.
+    fn render(app: &mut RuporApp, ctx: &egui::Context) -> bool {
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let drawn = !output.shapes.is_empty();
+        output.drop_without_applying_deltas();
+        drawn
+    }
+
+    /// Центр самой верхней акцентной кнопки (главное действие экрана).
+    fn top_accent_button_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
+        let mut best: Option<(f32, egui::Pos2)> = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
+                if rect_shape.fill == crate::ui::theme::ACCENT
+                    && rect_shape.rect.width() >= 100.0
+                    && best
+                        .as_ref()
+                        .is_none_or(|(y, _)| rect_shape.rect.min.y < *y)
+                {
+                    best = Some((rect_shape.rect.min.y, rect_shape.rect.center()));
+                }
+            }
+        }
+        best.map(|(_, center)| center)
+    }
+
+    /// Клик по позиции: кадр с наведением, нажатием и отпусканием.
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = window_input();
+        input.events.push(egui::Event::PointerMoved(pos));
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        input
+    }
+
+    #[test]
+    fn column_is_centered_in_window() {
+        let ctx = egui::Context::default();
+        let mut label_rect = None;
+        let output = ctx.run_ui(window_input(), |ui| {
+            crate::ui::widgets::column(ui, |ui| {
+                label_rect = Some(ui.label("x").rect);
+            });
+        });
+        output.drop_without_applying_deltas();
+        let rect = label_rect.expect("метка отрисована");
+        // Колонка шириной COLUMN_WIDTH центрирована: центр метки
+        // внутри неё совпадает с центром окна.
+        let expected = WINDOW_WIDTH / 2.0;
+        assert!(
+            (rect.center().x - expected).abs() < 0.5,
+            "центр колонки: {}, ожидалось {}",
+            rect.center().x,
+            expected
+        );
+    }
+
+    #[test]
+    fn card_starts_after_column_padding() {
+        let ctx = egui::Context::default();
+        let mut label_rect = None;
+        let output = ctx.run_ui(window_input(), |ui| {
+            crate::ui::widgets::column(ui, |ui| {
+                crate::ui::widgets::card(ui, |ui| {
+                    label_rect = Some(ui.label("x").rect);
+                });
+            });
+        });
+        output.drop_without_applying_deltas();
+        let rect = label_rect.expect("метка отрисована");
+        // Левый край колонки + внутренний отступ карточки.
+        let expected = (WINDOW_WIDTH - crate::ui::widgets::COLUMN_WIDTH) / 2.0
+            + crate::ui::widgets::CARD_PADDING as f32;
+        assert!(
+            (rect.min.x - expected).abs() < 0.5,
+            "левый край карточки: {}, ожидалось {}",
+            rect.min.x,
+            expected
+        );
+    }
+
+    #[test]
+    fn all_screens_render() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+
+        // Экран авторизации (дефолтное состояние).
+        assert!(render(&mut app, &ctx), "экран авторизации пуст");
+
+        // Лобби.
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+        });
+        assert!(render(&mut app, &ctx), "лобби пустое");
+
+        // Комната.
+        app.state.update(|st| {
+            st.room = Some(crate::infrastructure::state::ActiveRoom {
+                info: RoomInfo {
+                    code: "ABC123".into(),
+                    name: "Комната".into(),
+                },
+                members: vec![RoomMember {
+                    user_id: 1,
+                    username: "tester".into(),
+                    muted: false,
+                }],
+            });
+        });
+        assert!(render(&mut app, &ctx), "комната пустая");
+    }
+
+    #[test]
+    fn auth_login_click_sends_connect() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+
+        // Кадр 1: найти кнопку «Войти» (самая верхняя акцентная).
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let center = top_accent_button_center(&output).expect("кнопка «Войти» найдена");
+        output.drop_without_applying_deltas();
+
+        // Кадр 2: клик по ней — намерение уходит в handle.
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        let cmd = cmd_rx.try_recv().expect("команда отправлена");
+        assert!(
+            matches!(
+                cmd,
+                UiCommand::Connect {
+                    register: false,
+                    ..
+                }
+            ),
+            "ожидался вход, получено: {cmd:?}"
+        );
+    }
+
+    fn test_app_with(handle: NetHandle) -> RuporApp {
+        let container = ClientContainer::for_ui_tests(test_store());
+        // Подменяем handle команд: контейнер тестовый, поле публично.
+        RuporApp {
+            state: container.state,
+            commands: handle,
+            auth: AuthView::new(),
+            lobby: LobbyView::new(),
+            room: RoomView::new(),
+        }
+    }
+
+    #[test]
+    fn room_leave_click_sends_leave() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+            st.room = Some(crate::infrastructure::state::ActiveRoom {
+                info: RoomInfo {
+                    code: "ABC123".into(),
+                    name: "Комната".into(),
+                },
+                members: vec![],
+            });
+        });
+
+        // Кадр 1: «Покинуть комнату» — единственная кнопка DANGER.
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let mut danger = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
+                if rect_shape.fill == crate::ui::theme::DANGER {
+                    danger = Some(rect_shape.rect.center());
+                }
+            }
+        }
+        let center = danger.expect("кнопка выхода найдена");
+        output.drop_without_applying_deltas();
+
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::LeaveRoom)));
+    }
+}

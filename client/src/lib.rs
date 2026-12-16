@@ -1,17 +1,25 @@
 //! Клиент голосовых комнат `rast_rupor`: eframe + egui UI,
 //! WebSocket-протокол, Opus-аудио через cpal.
 //!
+//! Архитектура: код сгруппирован по функциям в `apps/` (auth, channels,
+//! audio), общие адаптеры — в `infrastructure/` (транспорт, состояние,
+//! часы, сетевой поток), общий UI-слой — в `ui/` (тема, элементы,
+//! оболочка), сборка всех слоёв — в `di/` ([`ClientContainer`]).
+//!
 //! Точки входа: [`run`] (библиотека) и бинарь `rast_rupor_client`.
 
-pub mod app;
-pub mod audio;
-pub mod net;
-pub mod state;
-pub mod theme;
+pub mod apps;
+pub mod di;
+pub mod infrastructure;
+pub mod ui;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eframe::egui;
+
+use crate::di::ClientContainer;
+use crate::infrastructure::state::RepaintHook;
+use crate::ui::RuporApp;
 
 /// Размер окна по умолчанию.
 const WINDOW_SIZE: [f32; 2] = [720.0, 640.0];
@@ -22,11 +30,17 @@ const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 560.0];
 pub fn run() -> eframe::Result {
     // Свой контекст egui: сетевой поток использует его для request_repaint.
     let ctx = egui::Context::default();
-    theme::apply(&ctx);
+    ui::theme::apply(&ctx);
 
-    let state = Arc::new(Mutex::new(state::NetState::default()));
-    let net = net::spawn_net(Arc::clone(&state), ctx.clone());
-    let app = app::RuporApp::new(net, Arc::clone(&state));
+    // Хук перерисовки: сетевой поток просит окно перерисоваться
+    // после изменения состояния.
+    let repaint: RepaintHook = {
+        let ctx = ctx.clone();
+        Arc::new(move || ctx.request_repaint())
+    };
+
+    let container = ClientContainer::spawn(repaint);
+    let app = RuporApp::new(container);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

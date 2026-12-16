@@ -55,6 +55,12 @@ impl JitterBuffer {
     }
 }
 
+impl Default for JitterBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Смешать потоки суммированием с жёстким ограничением до i16
 /// (насыщение, а не переполнение).
 ///

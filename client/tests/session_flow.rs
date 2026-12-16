@@ -1,0 +1,397 @@
+//! Сценарные тесты сетевого цикла клиента: транспорт-заглушка и
+//! управление звуком-заглушка проверяют полный путь «команда UI →
+//! сообщение серверу → событие сервера → состояние → звук».
+//!
+//! Цикл запускается настоящей сборкой [`client::di::ClientContainer::
+//! with_dependencies`], поэтому тесты ловят ошибки маршрутизации
+//! и итогов сессии, а не только чистые функции.
+
+mod support;
+
+use protocol::{frame, ClientMessage, ErrorCode, RoomInfo, RoomMember, ServerMessage};
+use support::{failing_factory, Harness};
+
+use client::infrastructure::state::{Identity, Screen, UiCommand};
+
+/// Собрать harness и провести вход: Connect → Ready с токеном.
+fn harness_with_session(token: &str, user_id: u64, username: &str) -> Harness {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: username.into(),
+        password: "password123".into(),
+        register: false,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some(token.into()),
+        user_id,
+        username: username.into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+    harness
+}
+
+fn room_info() -> RoomInfo {
+    RoomInfo {
+        code: "ABC123".into(),
+        name: "Комната".into(),
+    }
+}
+
+#[test]
+fn connect_command_sends_login_then_register_for_registration() {
+    let harness = Harness::start();
+
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+    });
+    harness.wait(|h| {
+        h.sent()
+            .iter()
+            .any(|m| matches!(m, ClientMessage::Login { username, .. } if username == "anya"))
+    });
+
+    // Команда Connect внутри живой сессии игнорируется: новый вход
+    // возможен только после завершения сессии (обрыв соединения).
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "boris".into(),
+        password: "password123".into(),
+        register: true,
+    });
+    harness.close_connection();
+    harness.wait(|h| h.snapshot().status == "Соединение потеряно");
+
+    // Регистрация после обрыва — отдельная сессия тем же транспортом.
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "boris".into(),
+        password: "password123".into(),
+        register: true,
+    });
+    harness.wait(|h| {
+        h.sent()
+            .iter()
+            .any(|m| matches!(m, ClientMessage::Register { username, .. } if username == "boris"))
+    });
+}
+
+#[test]
+fn ready_sets_identity_and_token_stays_out_of_snapshot() {
+    let harness = harness_with_session("token-42", 7, "anya");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.screen, Screen::Lobby);
+    assert_eq!(
+        snapshot.identity,
+        Some(Identity {
+            user_id: 7,
+            username: "anya".into(),
+        })
+    );
+    assert_eq!(snapshot.status, "Подключено");
+
+    // Токен сохранён внутри для переподключения, но в снимке его нет.
+    let serialized = serde_json::to_string(&snapshot).expect("serialize");
+    assert!(!serialized.contains("token-42"));
+}
+
+#[test]
+fn bad_password_shows_error_and_session_stays_alive() {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "bad".into(),
+        register: false,
+    });
+    harness.push_server(&ServerMessage::Error {
+        code: ErrorCode::BadPassword,
+    });
+    harness.wait(|h| h.snapshot().error.as_deref() == Some("Неверный username или пароль"));
+
+    // Сессия жива: успешный ready после ошибки переключает экран.
+    harness.push_server(&ServerMessage::Ready {
+        token: None,
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+}
+
+#[test]
+fn unauthenticated_error_ends_session() {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+    });
+    harness.push_server(&ServerMessage::Error {
+        code: ErrorCode::Unauthenticated,
+    });
+    // Сессия завершена: итоговый статус «соединение потеряно».
+    harness.wait(|h| h.snapshot().status == "Соединение потеряно");
+    assert!(harness.snapshot().error.is_some());
+}
+
+#[test]
+fn room_state_starts_audio_once_and_repeated_state_only_resets() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    let members = vec![RoomMember {
+        user_id: 7,
+        username: "anya".into(),
+        muted: false,
+    }];
+
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: members.clone(),
+    });
+    harness.wait(|h| h.snapshot().screen == Screen::Room);
+    harness.wait(|h| h.audio.start_count() == 1);
+    assert!(harness.audio.running());
+
+    // Повторное состояние (смена комнаты при живом звуке) не
+    // перезапускает аудио, а сбрасывает микшер.
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members,
+    });
+    harness.wait(|h| h.audio.reset_count() == 1);
+    assert_eq!(harness.audio.start_count(), 1);
+    assert_eq!(harness.audio.started_users(), vec![7]);
+}
+
+#[test]
+fn leave_room_sends_command_stops_audio_and_clears_state() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![],
+    });
+    harness.wait(|h| h.audio.start_count() == 1);
+
+    harness.commands(UiCommand::LeaveRoom);
+    // Сервер на leave не отвечает: чистка оптимистичная.
+    harness.wait(|h| {
+        h.snapshot().room.is_none()
+            && h.snapshot().screen == Screen::Lobby
+            && h.audio.stop_count() >= 1
+    });
+    assert!(harness.sent_contains(&ClientMessage::LeaveRoom {}));
+}
+
+#[test]
+fn disconnect_stops_audio_and_reports_lost_connection() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![],
+    });
+    harness.wait(|h| h.audio.start_count() == 1);
+
+    harness.close_connection();
+    harness.wait(|h| {
+        let snapshot = h.snapshot();
+        snapshot.status == "Соединение потеряно"
+            && !snapshot.connected
+            && snapshot.room.is_none()
+            && snapshot.screen == Screen::Lobby
+    });
+    // Личность и токен сохранены: переподключение возможно.
+    assert!(harness.snapshot().identity.is_some());
+    assert!(harness.audio.stop_count() >= 1);
+}
+
+#[test]
+fn logout_returns_to_auth_and_stops_audio() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![],
+    });
+    harness.wait(|h| h.audio.start_count() == 1);
+
+    harness.commands(UiCommand::Logout);
+    harness.wait(|h| {
+        let snapshot = h.snapshot();
+        snapshot.status == "Вы вышли из системы"
+            && snapshot.screen == Screen::Auth
+            && snapshot.identity.is_none()
+    });
+    assert!(harness.sent_contains(&ClientMessage::Logout {}));
+    assert!(harness.audio.stop_count() >= 1);
+
+    // Токен сброшен: переподключение после logout невозможно.
+    assert!(!harness.snapshot().can_reconnect);
+}
+
+#[test]
+fn reconnect_uses_token_from_internal_state() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.close_connection();
+    harness.wait(|h| h.snapshot().status == "Соединение потеряно");
+    assert!(harness.snapshot().can_reconnect);
+
+    // UI отправляет пустую команду: токен и адрес берёт сессия.
+    harness.commands(UiCommand::Reconnect);
+    harness.wait(|h| {
+        h.sent().iter().any(|m| {
+            matches!(
+                m,
+                ClientMessage::Auth { token, .. } if token == "token-42"
+            )
+        })
+    });
+
+    // Auth не несёт токен: личность восстанавливается, экран — лобби.
+    harness.push_server(&ServerMessage::Ready {
+        token: None,
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected && h.snapshot().screen == Screen::Lobby);
+}
+
+#[test]
+fn connect_failure_shows_error() {
+    let harness = Harness::with_factory(Some(failing_factory("соединение закрыто")));
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+    });
+    harness.wait(|h| {
+        h.snapshot()
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("соединение закрыто"))
+    });
+    assert!(!harness.snapshot().connected);
+}
+
+#[test]
+fn mute_command_sends_and_updates_state() {
+    let harness = harness_with_session("token-42", 7, "anya");
+
+    harness.commands(UiCommand::SetMuted(true));
+    harness.wait(|h| h.sent_contains(&ClientMessage::Mute { muted: true }) && h.snapshot().muted);
+    assert!(harness.audio.mute_calls().contains(&true));
+}
+
+#[test]
+fn encoded_frames_reach_network_only_when_unmuted() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![],
+    });
+    harness.wait(|h| h.audio.start_count() == 1);
+
+    // Кадр «микрофона» (через канал аудио) уходит в сеть.
+    harness.audio.emit_frame(vec![0xAA; 4]);
+    harness.wait(|h| !h.binary_frames().is_empty());
+
+    // На mute кадры не отправляются.
+    harness.commands(UiCommand::SetMuted(true));
+    harness.wait(|h| h.snapshot().muted);
+    let before = harness.binary_frames().len();
+    harness.audio.emit_frame(vec![0xBB; 4]);
+    // Небольшая пауза: если бы кадр уходил, транспорт записал бы его.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(harness.binary_frames().len(), before, "кадр ушёл на mute");
+}
+
+#[test]
+fn peer_frames_reach_audio_and_own_echo_is_ignored() {
+    let harness = harness_with_session("token-42", 7, "anya");
+
+    let peer_frame = [frame::build_header(8, 1).as_slice(), b"opus-payload"].concat();
+    harness.push_binary(peer_frame);
+    harness.wait(|h| !h.audio.peer_frames().is_empty());
+
+    // Собственное эхо не передаётся микшеру. Отправляем кадр от 7 и
+    // затем чужой кадр от 9: ждём кадр 9 и проверяем состав.
+    let own_echo = [frame::build_header(7, 2).as_slice(), b"echo"].concat();
+    harness.push_binary(own_echo);
+    let other = [frame::build_header(9, 3).as_slice(), b"data"].concat();
+    harness.push_binary(other);
+    harness.wait(|h| h.audio.peer_frames().iter().any(|(id, _)| *id == 9));
+    let frames = harness.audio.peer_frames();
+    assert!(
+        !frames.iter().any(|(id, _)| *id == 7),
+        "эхо 7 попало в микшер"
+    );
+}
+
+#[test]
+fn speaking_highlight_follows_clock() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![RoomMember {
+            user_id: 8,
+            username: "boris".into(),
+            muted: false,
+        }],
+    });
+    harness.wait(|h| h.snapshot().screen == Screen::Room);
+
+    harness.push_binary([frame::build_header(8, 1).as_slice(), b"x"].concat());
+    harness.wait(|h| h.snapshot().speaking.contains(&8));
+
+    // После окна подсветки метка устаревает: снимок без участника 8.
+    harness.clock.advance(2_000);
+    assert!(!harness.snapshot().speaking.contains(&8));
+}
+
+#[test]
+fn peer_left_removes_member_and_mixer_slot() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![
+            RoomMember {
+                user_id: 7,
+                username: "anya".into(),
+                muted: false,
+            },
+            RoomMember {
+                user_id: 8,
+                username: "boris".into(),
+                muted: false,
+            },
+        ],
+    });
+    harness.wait(|h| h.audio.start_count() == 1);
+
+    harness.push_server(&ServerMessage::PeerLeft { user_id: 8 });
+    harness.wait(|h| {
+        h.snapshot()
+            .room
+            .as_ref()
+            .is_some_and(|room| room.members.len() == 1)
+    });
+    assert!(harness.audio.peer_left_users().contains(&8));
+}
+
+#[test]
+fn malformed_json_is_ignored_and_session_survives() {
+    let harness = harness_with_session("token-42", 7, "anya");
+
+    harness.push(client::infrastructure::transport::TransportEvent::Text(
+        "{не json".into(),
+    ));
+    // Сессия жива: следующее сообщение обрабатывается.
+    harness.push_server(&ServerMessage::RoomState {
+        room: room_info(),
+        members: vec![],
+    });
+    harness.wait(|h| h.snapshot().screen == Screen::Room);
+}

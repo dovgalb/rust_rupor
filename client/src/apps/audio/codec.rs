@@ -126,6 +126,56 @@ pub const DECODE_BUFFER_SAMPLES: usize = 120 * SAMPLE_RATE_HZ as usize / 1000;
 
 /// Проверка контракта: константы согласованы.
 pub const fn _assert_audio_contract() {
-    assert!(CHANNELS == 1);
-    assert!(FRAME_SAMPLES == 960);
+    const {
+        assert!(CHANNELS == 1);
+        assert!(FRAME_SAMPLES == 960);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-trip контракта: кадр тишины кодируется и декодируется
+    /// обратно в кадр той же длины.
+    #[test]
+    fn silence_roundtrip_preserves_frame_length() {
+        let mut encoder = OpusEncodeCodec::new().expect("encoder");
+        let mut decoder = OpusDecodeCodec::new().expect("decoder");
+
+        let packet = encoder.encode(&vec![0i16; FRAME_SAMPLES]).expect("encode");
+        assert!(!packet.is_empty());
+        assert!(packet.len() <= protocol::audio::MAX_AUDIO_FRAME_BYTES);
+
+        let mut out = vec![0i16; DECODE_BUFFER_SAMPLES];
+        let samples = decoder.decode(&packet, &mut out).expect("decode");
+        assert_eq!(samples, FRAME_SAMPLES);
+    }
+
+    /// Round-trip тонального сигнала: декодер возвращает полный кадр.
+    #[test]
+    fn tone_roundtrip_decodes_full_frame() {
+        let mut encoder = OpusEncodeCodec::new().expect("encoder");
+        let mut decoder = OpusDecodeCodec::new().expect("decoder");
+
+        let pcm: Vec<i16> = (0..FRAME_SAMPLES)
+            .map(|i| {
+                let t = i as f64 / SAMPLE_RATE_HZ as f64;
+                (3_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16
+            })
+            .collect();
+
+        let packet = encoder.encode(&pcm).expect("encode");
+        let mut out = vec![0i16; DECODE_BUFFER_SAMPLES];
+        let samples = decoder.decode(&packet, &mut out).expect("decode");
+        assert_eq!(samples, FRAME_SAMPLES);
+    }
+
+    /// Битый пакет не роняет декодер: ошибка или пустой результат.
+    #[test]
+    fn garbage_packet_does_not_panic() {
+        let mut decoder = OpusDecodeCodec::new().expect("decoder");
+        let mut out = vec![0i16; DECODE_BUFFER_SAMPLES];
+        let _ = decoder.decode(&[0xFF; 20], &mut out);
+    }
 }

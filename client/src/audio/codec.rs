@@ -38,12 +38,15 @@ pub struct OpusEncodeCodec {
 
 impl OpusEncodeCodec {
     pub fn new() -> Result<Self, CodecError> {
-        let mut encoder =
-            opus::Encoder::new(SAMPLE_RATE_HZ, opus::Channels::Mono, opus::Application::Voip)
-                .map_err(|source| CodecError::Create {
-                    what: "encoder",
-                    source,
-                })?;
+        let mut encoder = opus::Encoder::new(
+            SAMPLE_RATE_HZ,
+            opus::Channels::Mono,
+            opus::Application::Voip,
+        )
+        .map_err(|source| CodecError::Create {
+            what: "encoder",
+            source,
+        })?;
         // Битрейт из аудиоконтракта (константы в `protocol::audio`).
         encoder
             .set_bitrate(opus::Bitrate::Bits(BITRATE_BPS as i32))
@@ -80,10 +83,12 @@ pub struct OpusDecodeCodec {
 
 impl OpusDecodeCodec {
     pub fn new() -> Result<Self, CodecError> {
-        let decoder = opus::Decoder::new(SAMPLE_RATE_HZ, opus::Channels::Mono)
-            .map_err(|source| CodecError::Create {
-                what: "decoder",
-                source,
+        let decoder =
+            opus::Decoder::new(SAMPLE_RATE_HZ, opus::Channels::Mono).map_err(|source| {
+                CodecError::Create {
+                    what: "decoder",
+                    source,
+                }
             })?;
         Ok(Self { decoder })
     }

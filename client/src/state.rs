@@ -13,11 +13,18 @@ pub enum UiCommand {
         register: bool,
     },
     /// Переподключиться по токену сессии.
-    Reconnect { server: String, token: String },
+    Reconnect {
+        server: String,
+        token: String,
+    },
     /// Переключить mute (клиент перестаёт передавать).
     SetMuted(bool),
-    CreateRoom { name: String },
-    JoinRoom { code: String },
+    CreateRoom {
+        name: String,
+    },
+    JoinRoom {
+        code: String,
+    },
     LeaveRoom,
     Logout,
 }

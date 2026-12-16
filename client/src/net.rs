@@ -11,10 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage, frame};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message,
-};
+use protocol::{frame, ClientMessage, ErrorCode, ServerMessage, PROTOCOL_VERSION};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::audio::streams::{AudioEvent, AudioSession};
 use crate::state::{Identity, MemberView, NetState, RoomView, UiCommand};
@@ -454,7 +452,8 @@ fn start_audio(session: &mut Session, state: &Arc<Mutex<NetState>>) {
         Err(e) => {
             // Аудио недоступно (нет устройств): текстовый протокол
             // продолжает работать, пользователь увидит статус.
-            eprintln!("аудиосессия не запущена: {e}");            let mut st = state.lock().expect("net state lock");
+            eprintln!("аудиосессия не запущена: {e}");
+            let mut st = state.lock().expect("net state lock");
             st.status = format!("Аудио недоступно: {e}");
             drop(st);
         }

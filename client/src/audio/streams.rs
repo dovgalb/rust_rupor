@@ -25,7 +25,7 @@ use protocol::audio::FRAME_SAMPLES;
 use protocol::frame;
 
 use super::codec::{self, AudioCodec, CodecError};
-use super::mixer::{JitterBuffer, mix};
+use super::mixer::{mix, JitterBuffer};
 use super::resample::LinearResampler;
 
 /// Ёмкость кольцевых буферов в сэмплах (1 секунда при 48 kHz). Кольца
@@ -94,7 +94,9 @@ impl AudioSession {
         events_rx: std::sync::mpsc::Receiver<AudioEvent>,
     ) -> Result<Self, AudioError> {
         let host = cpal::default_host();
-        let input_device = host.default_input_device().ok_or(AudioError::NoInputDevice)?;
+        let input_device = host
+            .default_input_device()
+            .ok_or(AudioError::NoInputDevice)?;
         let output_device = host
             .default_output_device()
             .ok_or(AudioError::NoOutputDevice)?;

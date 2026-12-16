@@ -1,0 +1,24 @@
+# Ручная сборка Windows-бинарника клиента.
+# Запуск: вкладка Actions → "Windows build" → Run workflow.
+name: Windows build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build client
+        run: cargo build --release -p rast_rupor_client
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rast_rupor_client-windows-x64
+          path: target/release/rast_rupor_client.exe

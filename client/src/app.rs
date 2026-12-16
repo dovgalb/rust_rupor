@@ -14,7 +14,8 @@ use crate::audio::streams::SPEAKING_WINDOW_MS;
 use crate::net::NetHandle;
 use crate::state::{NetState, Screen, UiCommand};
 
-/// Адрес сервера по умолчанию (локальный запуск).
+/// Адрес сервера по умолчанию (сервер и клиент на одной машине;
+/// к LAN-IP FortiClient packet filter не пропускает, loopback работает).
 const DEFAULT_SERVER: &str = "ws://127.0.0.1:8080/ws";
 
 pub struct RuporApp {

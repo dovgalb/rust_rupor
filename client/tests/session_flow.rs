@@ -235,6 +235,10 @@ fn address_change_does_not_send_previous_server_token() {
         code: ErrorCode::BadPassword,
     });
     harness.close_connection();
+    // Сессия B должна хотя бы начаться: dial выполняется после очистки
+    // статуса, иначе проверка ниже могла бы увидеть устаревший статус
+    // предыдущей сессии и послать Reconnect в живую сессию.
+    harness.wait(|h| h.dialed().len() == 2);
     harness.wait(|h| h.snapshot().status == "Соединение потеряно");
 
     // Переподключение идёт только к адресу, выдавшему токен: смена

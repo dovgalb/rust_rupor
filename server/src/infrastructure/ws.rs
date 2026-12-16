@@ -267,6 +267,34 @@ async fn route(
             container.rooms.on_leave_room(ctx);
             (vec![], false)
         }
+        ClientMessage::ListGuilds {} => (container.guilds.on_list_guilds(ctx).await, false),
+        ClientMessage::CreateGuild { name } => {
+            (container.guilds.on_create_guild(ctx, &name).await, false)
+        }
+        ClientMessage::JoinGuild { code } => {
+            (container.guilds.on_join_guild(ctx, &code).await, false)
+        }
+        ClientMessage::ListGuildMembers { guild_id } => {
+            (container.guilds.on_list_members(ctx, guild_id).await, false)
+        }
+        ClientMessage::RenameGuild { guild_id, name } => (
+            container.guilds.on_rename_guild(ctx, guild_id, &name).await,
+            false,
+        ),
+        ClientMessage::LeaveGuild { guild_id } => {
+            (container.guilds.on_leave_guild(ctx, guild_id).await, false)
+        }
+        ClientMessage::CreateInvite { guild_id } => (
+            container.guilds.on_create_invite(ctx, guild_id).await,
+            false,
+        ),
+        ClientMessage::ListInvites { guild_id } => {
+            (container.guilds.on_list_invites(ctx, guild_id).await, false)
+        }
+        ClientMessage::RevokeInvite { invite_id } => (
+            container.guilds.on_revoke_invite(ctx, invite_id).await,
+            false,
+        ),
         ClientMessage::Mute { muted } => {
             container.audio.on_mute(ctx.user_id, muted);
             (vec![], false)

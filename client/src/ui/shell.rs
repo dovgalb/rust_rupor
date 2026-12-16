@@ -442,4 +442,101 @@ mod tests {
 
         assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::LeaveRoom)));
     }
+
+    /// Состояние лобби с сообществом: пользователь подключён.
+    fn lobby_with_guild(app: &mut RuporApp) {
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+            st.guilds = vec![protocol::GuildInfo {
+                id: 1,
+                name: "Разработка".into(),
+                owner_id: 1,
+            }];
+        });
+    }
+
+    #[test]
+    fn lobby_renders_guild_panel_with_empty_state() {
+        // Пустое состояние: серверов нет, формы созданы.
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+        });
+        assert!(render(&mut app, &ctx), "лобби с панелью серверов пустое");
+    }
+
+    #[test]
+    fn lobby_renders_owner_guild_panel() {
+        // Владелец с выбранным сервером: участники, приглашения и
+        // одноразовый код рису без паники.
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        lobby_with_guild(&mut app);
+        app.state.update(|st| {
+            st.selected_guild = Some(1);
+            st.guild_members = vec![protocol::GuildMember {
+                user_id: 1,
+                username: "tester".into(),
+                is_owner: true,
+            }];
+            st.guild_invites = vec![protocol::InviteInfo {
+                id: 10,
+                guild_id: 1,
+                expires_at: 999,
+            }];
+            st.last_invite_code = Some("ABCDEFGHJK".into());
+        });
+        assert!(render(&mut app, &ctx), "панель владельца пуста");
+    }
+
+    #[test]
+    fn lobby_member_leave_guild_click_sends_leave() {
+        // Обычный участник выбранного сервера: «Покинуть сервер» —
+        // единственная кнопка DANGER на экране.
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+            st.guilds = vec![protocol::GuildInfo {
+                id: 1,
+                name: "Чужой".into(),
+                owner_id: 42,
+            }];
+            st.selected_guild = Some(1);
+        });
+
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let mut danger = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
+                if rect_shape.fill == crate::ui::theme::DANGER {
+                    danger = Some(rect_shape.rect.center());
+                }
+            }
+        }
+        let center = danger.expect("кнопка выхода с сервера найдена");
+        output.drop_without_applying_deltas();
+
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::LeaveGuild { guild_id: 1 })
+        ));
+    }
 }

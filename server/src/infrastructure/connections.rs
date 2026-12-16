@@ -97,6 +97,14 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Канал текущего соединения пользователя для рассылок
+    /// (события сообщества уходят только действующим участникам).
+    /// `None` — пользователь не подключён.
+    pub fn lookup(&self, user_id: u64) -> Option<OutSender> {
+        let inner = self.lock();
+        inner.get(&user_id).map(|handle| handle.tx.clone())
+    }
+
     /// Удалить соединение при закрытии сокета.
     ///
     /// `generation` защищает от гонки: если пользователя уже "подхватил"
@@ -176,6 +184,30 @@ mod tests {
         let again = registry.register(1, tx_again);
         assert!(!again.replaced_existing);
         assert!(rx_again.try_recv().is_err());
+    }
+
+    #[test]
+    fn lookup_returns_current_socket_sender() {
+        let registry = ConnectionRegistry::new();
+        let (tx_first, _rx_first) = out_channel();
+        let (tx_second, _rx_second) = out_channel();
+
+        assert!(
+            registry.lookup(1).is_none(),
+            "незарегистрированный пользователь"
+        );
+        let first = registry.register(1, tx_first.clone());
+        assert!(registry.lookup(1).is_some());
+
+        // Второй сокет вытесняет первый: очистка старой генерации
+        // не трогает текущее соединение.
+        let second = registry.register(1, tx_second);
+        assert!(!registry.remove(1, first.generation));
+        assert!(registry.lookup(1).is_some());
+
+        // Текущее соединение удаляется штатно:lookup пуст.
+        assert!(registry.remove(1, second.generation));
+        assert!(registry.lookup(1).is_none());
     }
 
     #[test]

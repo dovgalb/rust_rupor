@@ -3,13 +3,13 @@
 
 use rand::Rng;
 
-use crate::constants::{ROOM_CODE_ALPHABET, ROOM_CODE_LEN};
+use crate::constants::{CODE_ALPHABET, ROOM_CODE_LEN};
 
-/// Сгенерировать код комнаты из [ROOM_CODE_ALPHABET] длиной
+/// Сгенерировать код комнаты из [CODE_ALPHABET] длиной
 /// [ROOM_CODE_LEN].
 pub fn generate_room_code() -> String {
     (0..ROOM_CODE_LEN)
-        .map(|_| ROOM_CODE_ALPHABET[rand::rng().random_range(0..ROOM_CODE_ALPHABET.len())])
+        .map(|_| CODE_ALPHABET[rand::rng().random_range(0..CODE_ALPHABET.len())])
         .collect()
 }
 
@@ -22,7 +22,7 @@ mod tests {
         for _ in 0..100 {
             let code = generate_room_code();
             assert_eq!(code.len(), ROOM_CODE_LEN);
-            assert!(code.chars().all(|c| ROOM_CODE_ALPHABET.contains(&c)));
+            assert!(code.chars().all(|c| CODE_ALPHABET.contains(&c)));
         }
     }
 

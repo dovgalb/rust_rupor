@@ -19,6 +19,7 @@ use super::handlers as auth_handlers;
 use crate::apps::audio as audio_app;
 use crate::apps::audio::AudioController;
 use crate::apps::channels::{commands, events};
+use crate::apps::guilds::{commands as guild_commands, events as guild_events};
 use crate::infrastructure::session::NetSession;
 use crate::infrastructure::state::{StateStore, UiCommand};
 use crate::infrastructure::transport::{TransportEvent, TransportFactory};
@@ -174,6 +175,13 @@ async fn run_session(
         st.connecting = false;
         st.room = None;
         st.speaking.clear();
+        // Состояние сообществ привязано к сессии: после завершения
+        // список актуализируется новым запросом при переподключении.
+        st.guilds.clear();
+        st.selected_guild = None;
+        st.guild_members.clear();
+        st.guild_invites.clear();
+        st.last_invite_code = None;
         match end {
             SessionEnd::Logout => {
                 // Разлогин: возвращаемся на экран авторизации.
@@ -247,6 +255,9 @@ async fn on_server_message(
             username,
         } => {
             auth_handlers::on_ready(server, token, user_id, username, deps);
+            // Список своих серверов запрашивается после каждой успешной
+            // авторизации (первый вход и переподключение по токену).
+            guild_commands::list_guilds(session).await;
             None
         }
         ServerMessage::Error { code } => auth_handlers::on_error(code, deps),
@@ -270,6 +281,55 @@ async fn on_server_message(
             // Смена пароля выполнена: сервер отозвал все сессии и
             // закрывает соединение. Требуется повторный вход.
             Some(SessionEnd::PasswordChanged)
+        }
+        ServerMessage::GuildList { guilds } => {
+            guild_events::on_guild_list(deps, guilds);
+            None
+        }
+        ServerMessage::GuildCreated { guild } => {
+            guild_events::on_guild_created(deps, guild);
+            None
+        }
+        ServerMessage::GuildJoined { guild } => {
+            guild_events::on_guild_joined(deps, guild);
+            None
+        }
+        ServerMessage::GuildLeft { guild_id } => {
+            guild_events::on_guild_left(deps, guild_id);
+            None
+        }
+        ServerMessage::GuildRenamed { guild_id, name } => {
+            guild_events::on_guild_renamed(deps, guild_id, name);
+            None
+        }
+        ServerMessage::GuildMemberJoined { guild_id, member } => {
+            guild_events::on_guild_member_joined(deps, guild_id, member);
+            None
+        }
+        ServerMessage::GuildMemberLeft { guild_id, user_id } => {
+            guild_events::on_guild_member_left(deps, guild_id, user_id);
+            None
+        }
+        ServerMessage::GuildMembers { guild_id, members } => {
+            guild_events::on_guild_members(deps, guild_id, members);
+            None
+        }
+        ServerMessage::InviteCreated {
+            guild_id,
+            invite_id,
+            code,
+            expires_at,
+        } => {
+            guild_events::on_invite_created(deps, guild_id, invite_id, code, expires_at);
+            None
+        }
+        ServerMessage::InviteList { guild_id, invites } => {
+            guild_events::on_invite_list(deps, guild_id, invites);
+            None
+        }
+        ServerMessage::InviteRevoked { invite_id } => {
+            guild_events::on_invite_revoked(deps, invite_id);
+            None
         }
     }
 }
@@ -295,6 +355,38 @@ async fn handle_ui_command(
         }
         UiCommand::SetMuted(muted) => {
             audio_app::handlers::set_muted(session, muted, deps).await;
+            None
+        }
+        UiCommand::ListGuilds => {
+            guild_commands::list_guilds(session).await;
+            None
+        }
+        UiCommand::CreateGuild { name } => {
+            guild_commands::create_guild(session, name).await;
+            None
+        }
+        UiCommand::JoinGuild { code } => {
+            guild_commands::join_guild(session, code).await;
+            None
+        }
+        UiCommand::SelectGuild { guild_id } => {
+            guild_commands::select_guild(session, deps, guild_id).await;
+            None
+        }
+        UiCommand::RenameGuild { guild_id, name } => {
+            guild_commands::rename_guild(session, guild_id, name).await;
+            None
+        }
+        UiCommand::LeaveGuild { guild_id } => {
+            guild_commands::leave_guild(session, guild_id).await;
+            None
+        }
+        UiCommand::CreateInvite { guild_id } => {
+            guild_commands::create_invite(session, guild_id).await;
+            None
+        }
+        UiCommand::RevokeInvite { invite_id } => {
+            guild_commands::revoke_invite(session, invite_id).await;
             None
         }
         UiCommand::Logout => {

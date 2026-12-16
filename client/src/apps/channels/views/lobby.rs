@@ -1,7 +1,10 @@
-//! Лобби: создание/вход в комнату, переподключение, выход.
+//! Лобби: панель серверов-сообществ (этап 04) и отдельный раздел
+//! старых комнат по коду (вход в голос сохраняется до этапа 08),
+//! переподключение, выход.
 
 use eframe::egui::{RichText, Ui};
 
+use crate::apps::guilds::views::GuildsPanel;
 use crate::infrastructure::state::{ClientSnapshot, UiCommand};
 use crate::ui::theme;
 use crate::ui::widgets::{
@@ -9,6 +12,7 @@ use crate::ui::widgets::{
 };
 
 pub struct LobbyView {
+    guilds: GuildsPanel,
     room_name: String,
     room_code: String,
 }
@@ -16,13 +20,14 @@ pub struct LobbyView {
 impl LobbyView {
     pub fn new() -> Self {
         Self {
+            guilds: GuildsPanel::new(),
             room_name: String::new(),
             room_code: String::new(),
         }
     }
 
     /// Нарисовать экран и вернуть намерение пользователя, если оно
-    /// сформировано. Кнопки комнаты активны только при соединении.
+    /// сформировано. Кнопки комнат активны только при соединении.
     pub fn draw(&mut self, ui: &mut Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
         let mut intent = None;
         let username = snapshot
@@ -52,23 +57,30 @@ impl LobbyView {
                 ui.add_space(12.0);
             }
 
+            // Серверы-сообщества: членство независимо от подключения
+            // и голоса.
+            if let Some(cmd) = self.guilds.draw(ui, snapshot) {
+                intent = Some(cmd);
+            }
+            ui.add_space(12.0);
+
+            // Отдельный раздел: старые комнаты по коду (вход в голос
+            // сохраняется до этапа 08).
             card(ui, |ui| {
-                caption(ui, "СОЗДАТЬ КОМНАТУ");
+                caption(ui, "КОМНАТЫ ПО КОДУ (ВХОД В ГОЛОС, ДО ЭТАПА 08)");
                 text_field(ui, &mut self.room_name, "название комнаты");
                 ui.add_space(10.0);
-                if full_width_primary_button(ui, "Создать").clicked() && snapshot.connected {
+                if full_width_primary_button(ui, "Создать комнату").clicked() && snapshot.connected
+                {
                     intent = Some(UiCommand::CreateRoom {
                         name: self.room_name.clone(),
                     });
                 }
-            });
-            ui.add_space(12.0);
-
-            card(ui, |ui| {
-                caption(ui, "ВОЙТИ В КОМНАТУ ПО КОДУ");
+                ui.add_space(12.0);
                 text_field(ui, &mut self.room_code, "код из 6 символов");
                 ui.add_space(10.0);
-                if full_width_primary_button(ui, "Войти").clicked() && snapshot.connected {
+                if full_width_primary_button(ui, "Войти в комнату").clicked() && snapshot.connected
+                {
                     intent = Some(UiCommand::JoinRoom {
                         code: self.room_code.clone(),
                     });

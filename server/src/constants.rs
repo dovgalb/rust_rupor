@@ -5,8 +5,8 @@ use std::time::Duration;
 /// Лимит участников комнаты.
 pub const MAX_ROOM_MEMBERS: usize = 8;
 
-/// Алфавит кода комнаты (без неоднозначных символов O/0, I/1).
-pub const ROOM_CODE_ALPHABET: [char; 32] = [
+/// Алфавит кодов (комнаты и приглашения): без неоднозначных символов O/0, I/1.
+pub const CODE_ALPHABET: [char; 32] = [
     'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K', 'L', 'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'U',
     'V', 'W', 'X', 'Y', 'Z', '2', '3', '4', '5', '6', '7', '8', '9',
 ];
@@ -16,6 +16,17 @@ pub const ROOM_CODE_LEN: usize = 6;
 
 /// Максимум попыток сгенерировать уникальный код комнаты.
 pub const ROOM_CODE_MAX_ATTEMPTS: usize = 10;
+
+/// Длина кода приглашения. Длиннее кода комнаты: код unknown'у
+/// нельзя подбирать перебором, а вводить его человеку удобно.
+pub const INVITE_CODE_LEN: usize = 10;
+
+/// Максимум попыток сгенерировать уникальный код приглашения.
+pub const INVITE_CODE_MAX_ATTEMPTS: usize = 10;
+
+/// Срок действия приглашения по умолчанию: сутки. Ограниченный срок
+/// обязательнен по ТЗ; тесты истечения подменяют часы сервера.
+pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Длина случайного токена сессии в байтах.
 pub const SESSION_TOKEN_LEN: usize = 32;

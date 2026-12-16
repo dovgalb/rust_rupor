@@ -15,7 +15,12 @@ use serde::{Deserialize, Serialize};
 /// - 2 — этап 03 refactor-промпта: смена пароля, коды ошибок сессий
 ///   (`session_expired`, `session_replaced`, `too_many_requests`),
 ///   ограничение длины пароля. Сервер отклоняет клиентов версии 1.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// - 3 — этап 04 refactor-промпта: серверы-сообщества (создание, список,
+///   участники, переименование, выход), приглашения (создание, список,
+///   отзыв, вступление по коду) и связанные коды ошибок. Сервер
+///   отклоняет клиентов версий 1 и 2: новые команды без нового сервера
+///   молча терялись бы, поэтому несовместимость проверяется явно.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Минимальная длина username.
 pub const USERNAME_MIN_LEN: usize = 3;
@@ -29,6 +34,8 @@ pub const PASSWORD_MIN_LEN: usize = 8;
 pub const PASSWORD_MAX_LEN: usize = 128;
 /// Максимальная длина имени комнаты.
 pub const ROOM_NAME_MAX_LEN: usize = 64;
+/// Максимальная длина названия сервера-сообщества.
+pub const GUILD_NAME_MAX_LEN: usize = 64;
 
 /// Сообщение клиента. Текстовый кадр WebSocket, JSON с полем `type`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +71,32 @@ pub enum ClientMessage {
     LeaveRoom {},
     /// Состояние mute клиента; сервер только рассылает его остальным.
     Mute { muted: bool },
+    /// Список своих серверов-сообществ (членства текущего пользователя).
+    /// Клиент запрашивает его после каждой успешной авторизации: так
+    /// восстанавливается актуальное состояние после переподключения.
+    ListGuilds {},
+    /// Создать сервер-сообщество: членство создателя (владельца)
+    /// создаётся в той же транзакции.
+    CreateGuild { name: String },
+    /// Вступить в сервер по коду приглашения. Повторное вступление
+    /// действующего участника не создаёт дубликат членства.
+    JoinGuild { code: String },
+    /// Список участников сервера (только для участников сообщества).
+    ListGuildMembers { guild_id: u64 },
+    /// Переименовать сервер (только владелец).
+    RenameGuild { guild_id: u64, name: String },
+    /// Покинуть сервер (участник, не владелец). Сервер отвечает
+    /// `guild_left`; остальным участникам уходит `guild_member_left`.
+    LeaveGuild { guild_id: u64 },
+    /// Создать приглашение на сервер (только владелец): полный код
+    /// показывается один раз, в БД хранится только его хэш.
+    CreateInvite { guild_id: u64 },
+    /// Список действующих приглашений сервера (только владелец):
+    /// идентификаторы и сроки действия, без кодов.
+    ListInvites { guild_id: u64 },
+    /// Отозвать приглашение (только владелец). Уже вступившие
+    /// участники остаются в сообществе.
+    RevokeInvite { invite_id: u64 },
 }
 
 /// Сообщение сервера.
@@ -93,6 +126,71 @@ pub enum ServerMessage {
     /// Пароль успешно изменён: все сессии пользователя отозваны,
     /// сервер закрывает сокет, требуется повторный вход.
     PasswordChanged {},
+    /// Список своих серверов-сообществ: ответ на `list_guilds`
+    /// (клиент запрашивает его после каждой успешной авторизации).
+    GuildList { guilds: Vec<GuildInfo> },
+    /// Сервер создан: ответ создателю (владельцу).
+    GuildCreated { guild: GuildInfo },
+    /// Вступление по приглашению выполнено: ответ вступившему.
+    /// Повторное вступление участника тоже получает этот ответ
+    /// (идемпотентно, без дубликата членства).
+    GuildJoined { guild: GuildInfo },
+    /// Участник покинул сервер: ответ покинувшему.
+    GuildLeft { guild_id: u64 },
+    /// Сервер переименован владельцем: рассылка всем участникам.
+    GuildRenamed { guild_id: u64, name: String },
+    /// В сообщество вступил новый участник: рассылка участникам.
+    GuildMemberJoined { guild_id: u64, member: GuildMember },
+    /// Участник покинул сообщество: рассылка оставшимся участникам.
+    GuildMemberLeft { guild_id: u64, user_id: u64 },
+    /// Список участников сервера: ответ на `list_guild_members`.
+    GuildMembers {
+        guild_id: u64,
+        members: Vec<GuildMember>,
+    },
+    /// Приглашение создано: полный код виден только здесь
+    /// (в БД хранится хэш); `expires_at` — unix-секунды.
+    InviteCreated {
+        guild_id: u64,
+        invite_id: u64,
+        code: String,
+        expires_at: i64,
+    },
+    /// Действующие приглашения сервера: ответ владельцу на
+    /// `list_invites` (без кодов — они хешируются).
+    InviteList {
+        guild_id: u64,
+        invites: Vec<InviteInfo>,
+    },
+    /// Приглашение отозвано: ответ владельцу.
+    InviteRevoked { invite_id: u64 },
+}
+
+/// Сервер-сообщество (`guild`). `owner_id` — однозначный источник
+/// информации о владельце: роль в членстве не хранится отдельно.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuildInfo {
+    pub id: u64,
+    pub name: String,
+    pub owner_id: u64,
+}
+
+/// Участник сервера-сообщества в составе `guild_members`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuildMember {
+    pub user_id: u64,
+    pub username: String,
+    /// Владелец сервера (`guild.owner_id == user_id`).
+    pub is_owner: bool,
+}
+
+/// Действующее приглашение без кода: идентификатор и срок действия
+/// (unix-секунды). Полный код показывается только при создании.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub id: u64,
+    pub guild_id: u64,
+    pub expires_at: i64,
 }
 
 /// Информация о комнате.
@@ -138,6 +236,21 @@ pub enum ErrorCode {
     RoomFull,
     /// Имя комнаты не проходит проверку.
     InvalidRoomName,
+    /// Сервер-сообщество не найдено или пользователь в него не входит
+    /// (единый код: наличие чужого сообщества не раскрывается).
+    GuildNotFound,
+    /// Действие требует владельца сервера (переименование,
+    /// приглашения, список приглашений).
+    NotGuildOwner,
+    /// Владелец не может покинуть свой сервер: сначала передайте
+    /// владение или удалите сервер (удаление пока не реализовано).
+    OwnerCannotLeave,
+    /// Приглашение с таким кодом не найдено или отозвано.
+    InviteNotFound,
+    /// Срок действия приглашения истёк.
+    InviteExpired,
+    /// Название сервера не проходит проверку.
+    InvalidGuildName,
     /// Пароль короче `PASSWORD_MIN_LEN`.
     InvalidPassword,
     /// Версия протокола клиента не поддерживается.
@@ -189,6 +302,20 @@ pub fn validate_room_name(name: &str) -> Result<(), ErrorCode> {
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err(ErrorCode::InvalidRoomName);
+    }
+    Ok(())
+}
+
+/// Проверка названия сервера-сообщества: непустое после trim,
+/// до `GUILD_NAME_MAX_LEN` символов, без управляющих символов.
+/// Дубликаты названий между серверами разрешены (как у имён комнат).
+pub fn validate_guild_name(name: &str) -> Result<(), ErrorCode> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > GUILD_NAME_MAX_LEN {
+        return Err(ErrorCode::InvalidGuildName);
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ErrorCode::InvalidGuildName);
     }
     Ok(())
 }
@@ -296,6 +423,22 @@ mod tests {
         roundtrip_client(&ClientMessage::LeaveRoom {});
         roundtrip_client(&ClientMessage::Mute { muted: true });
         roundtrip_client(&ClientMessage::Mute { muted: false });
+        roundtrip_client(&ClientMessage::ListGuilds {});
+        roundtrip_client(&ClientMessage::CreateGuild {
+            name: "Клуб".into(),
+        });
+        roundtrip_client(&ClientMessage::JoinGuild {
+            code: "AbCdEf1234".into(),
+        });
+        roundtrip_client(&ClientMessage::ListGuildMembers { guild_id: 7 });
+        roundtrip_client(&ClientMessage::RenameGuild {
+            guild_id: 7,
+            name: "Новое имя".into(),
+        });
+        roundtrip_client(&ClientMessage::LeaveGuild { guild_id: 7 });
+        roundtrip_client(&ClientMessage::CreateInvite { guild_id: 7 });
+        roundtrip_client(&ClientMessage::ListInvites { guild_id: 7 });
+        roundtrip_client(&ClientMessage::RevokeInvite { invite_id: 3 });
     }
 
     #[test]
@@ -337,6 +480,67 @@ mod tests {
             muted: true,
         });
         roundtrip_server(&ServerMessage::PasswordChanged {});
+        roundtrip_server(&ServerMessage::GuildList {
+            guilds: vec![GuildInfo {
+                id: 1,
+                name: "Клуб".into(),
+                owner_id: 7,
+            }],
+        });
+        roundtrip_server(&ServerMessage::GuildCreated {
+            guild: GuildInfo {
+                id: 1,
+                name: "Клуб".into(),
+                owner_id: 7,
+            },
+        });
+        roundtrip_server(&ServerMessage::GuildJoined {
+            guild: GuildInfo {
+                id: 1,
+                name: "Клуб".into(),
+                owner_id: 7,
+            },
+        });
+        roundtrip_server(&ServerMessage::GuildLeft { guild_id: 1 });
+        roundtrip_server(&ServerMessage::GuildRenamed {
+            guild_id: 1,
+            name: "Новый клуб".into(),
+        });
+        roundtrip_server(&ServerMessage::GuildMemberJoined {
+            guild_id: 1,
+            member: GuildMember {
+                user_id: 2,
+                username: "boris".into(),
+                is_owner: false,
+            },
+        });
+        roundtrip_server(&ServerMessage::GuildMemberLeft {
+            guild_id: 1,
+            user_id: 2,
+        });
+        roundtrip_server(&ServerMessage::GuildMembers {
+            guild_id: 1,
+            members: vec![GuildMember {
+                user_id: 7,
+                username: "anya".into(),
+                is_owner: true,
+            }],
+        });
+        roundtrip_server(&ServerMessage::InviteCreated {
+            guild_id: 1,
+            invite_id: 3,
+            code: "AbCdEf1234".into(),
+            expires_at: 1_700_000_000,
+        });
+        roundtrip_server(&ServerMessage::InviteList {
+            guild_id: 1,
+            invites: vec![InviteInfo {
+                id: 3,
+                guild_id: 1,
+                expires_at: 1_700_000_000,
+            }],
+        });
+        roundtrip_server(&ServerMessage::InviteRevoked { invite_id: 3 });
     }
 
     #[test]
@@ -392,9 +596,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_v2_and_change_password_is_snake_case() {
+    fn protocol_version_is_v3_and_change_password_is_snake_case() {
         assert_eq!(
-            PROTOCOL_VERSION, 2,
+            PROTOCOL_VERSION, 3,
             "несовместимое изменение — версия поднята"
         );
         let json = serde_json::to_string(&ClientMessage::ChangePassword {
@@ -403,6 +607,66 @@ mod tests {
         })
         .expect("serialize");
         assert!(json.contains("\"type\":\"change_password\""), "{json}");
+    }
+
+    #[test]
+    fn guild_messages_are_snake_case() {
+        let json = serde_json::to_string(&ClientMessage::CreateGuild {
+            name: "Клуб".into(),
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"create_guild\""), "{json}");
+        let json = serde_json::to_string(&ServerMessage::GuildMemberLeft {
+            guild_id: 1,
+            user_id: 2,
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"guild_member_left\""), "{json}");
+    }
+
+    #[test]
+    fn guild_error_codes_are_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::GuildNotFound).expect("serialize"),
+            "\"guild_not_found\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::NotGuildOwner).expect("serialize"),
+            "\"not_guild_owner\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::OwnerCannotLeave).expect("serialize"),
+            "\"owner_cannot_leave\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InviteNotFound).expect("serialize"),
+            "\"invite_not_found\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InviteExpired).expect("serialize"),
+            "\"invite_expired\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InvalidGuildName).expect("serialize"),
+            "\"invalid_guild_name\""
+        );
+    }
+
+    #[test]
+    fn validate_guild_name_boundaries() {
+        assert_eq!(validate_guild_name("Клуб"), Ok(()));
+        assert_eq!(validate_guild_name("  Клуб  "), Ok(()));
+        assert_eq!(validate_guild_name("   "), Err(ErrorCode::InvalidGuildName));
+        assert_eq!(validate_guild_name(""), Err(ErrorCode::InvalidGuildName));
+        assert_eq!(validate_guild_name(&"я".repeat(GUILD_NAME_MAX_LEN)), Ok(()));
+        assert_eq!(
+            validate_guild_name(&"я".repeat(GUILD_NAME_MAX_LEN + 1)),
+            Err(ErrorCode::InvalidGuildName)
+        );
+        assert_eq!(
+            validate_guild_name("has\nnewline"),
+            Err(ErrorCode::InvalidGuildName)
+        );
     }
 
     #[test]

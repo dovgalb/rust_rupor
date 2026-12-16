@@ -16,6 +16,10 @@ use crate::apps::auth::{
     SessionRepository, SessionService, UserRepository,
 };
 use crate::apps::channels::{RoomRepository, RoomsHandler, RoomsService};
+use crate::apps::guilds::{
+    GuildHandler, GuildRepository, GuildService, GuildUnitOfWork, InviteRepository,
+    MembershipRepository,
+};
 use crate::constants::{
     AUTH_FAILURE_WINDOW, AUTH_MAX_FAILURES, DEFAULT_SESSION_RECHECK, DEFAULT_SESSION_TTL,
 };
@@ -50,8 +54,9 @@ impl Default for SessionSettings {
 pub struct ServerContainer {
     /// База данных: пул и миграции. Ресурс процесса.
     pub db: Db,
-    /// Реестр активных соединений. Ресурс процесса.
-    pub connections: ConnectionRegistry,
+    /// Реестр активных соединений. Ресурс процесса: общий между
+    /// транспортом и рассылками приложений (события сообществ).
+    pub connections: Arc<ConnectionRegistry>,
     /// Ограничение частоты неудачных попыток аутентификации по IP.
     pub rate_limit: RateLimiter,
     /// Голосовое присутствие: комнаты, участники, mute, ретрансляция кадров.
@@ -60,6 +65,8 @@ pub struct ServerContainer {
     pub auth: AuthHandler,
     /// Хендлер команд старых комнат: создание, вход, выход.
     pub rooms: RoomsHandler,
+    /// Хендлер серверов-сообществ: членства, участники, приглашения.
+    pub guilds: GuildHandler,
     /// Хендлер голосовых команд и кадров: mute, ретрансляция.
     pub audio: AudioHandler,
     /// Интервал повторной проверки сессии на активном сокете
@@ -108,17 +115,36 @@ impl ServerContainer {
         let session_service =
             SessionService::new(db.clone(), users, sessions, settings.clock.clone());
         let change_password =
-            ChangePasswordService::new(db.clone(), users, sessions, uow, settings.clock);
+            ChangePasswordService::new(db.clone(), users, sessions, uow, settings.clock.clone());
 
         let voice = Arc::new(VoicePresence::new());
+        let connections = Arc::new(ConnectionRegistry::new());
+
+        // Серверы-сообщества: репозитории, UoW (сообщество + членство
+        // владельца одной транзакцией) и сервис с проверками прав.
+        // Рассылки сообществ используют общий реестр соединений.
+        let guild_records = GuildRepository;
+        let memberships = MembershipRepository;
+        let invites = InviteRepository;
+        let guild_uow = GuildUnitOfWork::new(db.clone(), guild_records, memberships, invites);
+        let guild_service = GuildService::new(
+            db.clone(),
+            guild_records,
+            memberships,
+            invites,
+            guild_uow,
+            settings.clock,
+        );
+        let guilds = GuildHandler::new(guild_service, Arc::clone(&connections));
 
         Self {
             db: db.clone(),
-            connections: ConnectionRegistry::new(),
+            connections,
             rate_limit: RateLimiter::new(AUTH_FAILURE_WINDOW, AUTH_MAX_FAILURES),
             voice: voice.clone(),
             auth: AuthHandler::new(registration, login, session_service, change_password),
             rooms: RoomsHandler::new(RoomsService::new(db, rooms), voice.clone()),
+            guilds,
             audio: AudioHandler::new(voice),
             session_recheck: settings.recheck,
         }

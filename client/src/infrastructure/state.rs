@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use protocol::{RoomInfo, RoomMember};
+use protocol::{GuildInfo, GuildMember, InviteInfo, RoomInfo, RoomMember};
 use serde::Serialize;
 
 use super::clock::Clock;
@@ -43,6 +43,38 @@ pub enum UiCommand {
         code: String,
     },
     LeaveRoom,
+    /// Запросить список своих серверов-сообществ.
+    ListGuilds,
+    /// Создать сервер-сообщество.
+    CreateGuild {
+        name: String,
+    },
+    /// Вступить в сервер по коду приглашения.
+    JoinGuild {
+        code: String,
+    },
+    /// Выбрать сервер в списке: `Some` — показать его участников
+    /// (и приглашения, если пользователь владелец), `None` — снять выбор.
+    SelectGuild {
+        guild_id: Option<u64>,
+    },
+    /// Переименовать сервер (только владелец).
+    RenameGuild {
+        guild_id: u64,
+        name: String,
+    },
+    /// Покинуть сервер (не владелец).
+    LeaveGuild {
+        guild_id: u64,
+    },
+    /// Создать приглашение на сервер (только владелец).
+    CreateInvite {
+        guild_id: u64,
+    },
+    /// Отозвать приглашение (только владелец).
+    RevokeInvite {
+        invite_id: u64,
+    },
     Logout,
 }
 
@@ -79,6 +111,18 @@ pub struct AppState {
     pub connecting: bool,
     pub room: Option<ActiveRoom>,
     pub muted: bool,
+    /// Список своих серверов-сообществ (членства текущего пользователя).
+    pub guilds: Vec<GuildInfo>,
+    /// Выбранный сервер в списке: его участники и (для владельца)
+    /// приглашения показываются в панели сообщества.
+    pub selected_guild: Option<u64>,
+    /// Участники выбранного сервера.
+    pub guild_members: Vec<GuildMember>,
+    /// Действующие приглашения выбранного сервера (без кодов).
+    pub guild_invites: Vec<InviteInfo>,
+    /// Код приглашения, показанный один раз при создании: хранится
+    /// до следующего создания/сброса, в БД не попадает (там хэш).
+    pub last_invite_code: Option<String>,
     /// Статусная строка для пользователя.
     pub status: String,
     /// Последняя ошибка сервера (человекочитаемо).
@@ -120,6 +164,19 @@ pub struct ClientSnapshot {
     pub identity: Option<Identity>,
     pub room: Option<ActiveRoom>,
     pub muted: bool,
+    /// Список своих серверов-сообществ.
+    pub guilds: Vec<GuildInfo>,
+    /// Выбранный сервер (панель сообщества в лобби).
+    pub selected_guild: Option<u64>,
+    /// Участники выбранного сервера.
+    pub guild_members: Vec<GuildMember>,
+    /// Действующие приглашения выбранного сервера (без кодов).
+    pub guild_invites: Vec<InviteInfo>,
+    /// Код приглашения, показанный один раз при создании.
+    pub last_invite_code: Option<String>,
+    /// Текущий пользователь — владелец выбранного сервера (панель
+    /// владельца: переименование, приглашения).
+    pub selected_guild_is_owner: bool,
     pub status: String,
     pub error: Option<String>,
     /// Участников, которые говорят прямо сейчас (окно подсветки).
@@ -173,6 +230,15 @@ impl StateStore {
     pub fn snapshot(&self) -> ClientSnapshot {
         let st = self.inner.lock().expect("state lock");
         let now = self.clock.now_ms();
+        // Владелец выбранного сервера: owner_id совпадает с личностью.
+        let selected_guild_is_owner =
+            st.selected_guild
+                .zip(st.identity.as_ref())
+                .is_some_and(|(guild_id, identity)| {
+                    st.guilds
+                        .iter()
+                        .any(|g| g.id == guild_id && g.owner_id == identity.user_id)
+                });
         ClientSnapshot {
             screen: st.screen(),
             connected: st.connected,
@@ -181,6 +247,12 @@ impl StateStore {
             identity: st.identity.clone(),
             room: st.room.clone(),
             muted: st.muted,
+            guilds: st.guilds.clone(),
+            selected_guild: st.selected_guild,
+            guild_members: st.guild_members.clone(),
+            guild_invites: st.guild_invites.clone(),
+            last_invite_code: st.last_invite_code.clone(),
+            selected_guild_is_owner,
             status: st.status.clone(),
             error: st.error.clone(),
             speaking: st

@@ -8,11 +8,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// Таймаут ожидания блокировки записи (SQLite сериализует писателей).
 /// Гонка параллельных регистраций ждёт завершения первой транзакции
 /// и затем получает ошибку уникальности вместо SQLITE_BUSY.
+/// Работает именно в WAL-режиме: писатель не требует эксклюзивной
+/// блокировки у читателей, поэтому второй писатель ждёт завершения
+/// первой транзакции, а не встаёт в дедлок «чтение → запись».
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Ошибка подсистемы БД.
@@ -38,6 +41,7 @@ impl Db {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)

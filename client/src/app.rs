@@ -77,6 +77,15 @@ impl RuporApp {
 
 impl eframe::App for RuporApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // eframe 0.38 передаёт корневой Ui без фона: CentralPanel
+        // закрашивает окно в цвет темы (panel_fill = theme::BG).
+        egui::CentralPanel::default().show(ui, |ui| self.draw(ui));
+    }
+}
+
+impl RuporApp {
+    /// Отрисовать экран, соответствующий текущему состоянию.
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let state = self.snapshot();
         match state.screen() {
             Screen::Auth => self.screen_auth(ui, &state),
@@ -84,9 +93,7 @@ impl eframe::App for RuporApp {
             Screen::Room => self.screen_room(ui, &state),
         }
     }
-}
 
-impl RuporApp {
     /// Экран авторизации: сервер, имя, пароль; вход или регистрация.
     fn screen_auth(&mut self, ui: &mut egui::Ui, state: &NetState) {
         column(ui, |ui| {
@@ -260,12 +267,11 @@ impl RuporApp {
     }
 }
 
-/// Центрированная колонка фиксированной ширины: отступы по бокам
-/// вычисляются от текущей ширины окна.
+/// Центрированная колонка фиксированной ширины: горизонтальная строка
+/// центрирует содержимое по главной оси, поэтому достаточно
+/// ограничить ширину колонки.
 fn column<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let side_space = ((ui.available_width() - COLUMN_WIDTH) / 2.0).max(0.0);
     ui.horizontal(|ui| {
-        ui.add_space(side_space);
         ui.vertical_centered_justified(|ui| {
             ui.set_width(COLUMN_WIDTH);
             add_contents(ui)
@@ -276,12 +282,17 @@ fn column<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -
 }
 
 /// Карточка-секция: фон, скругления и внутренний отступ.
+/// Содержимое выравнивается по левому краю: подписи и кнопки
+/// в карточках не должны наследовать центрирование колонки.
 fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(theme::CARD)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(CARD_PADDING))
-        .show(ui, add_contents)
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), add_contents)
+                .inner
+        })
         .inner
 }
 
@@ -374,5 +385,125 @@ fn status_area(ui: &mut egui::Ui, state: &NetState) {
     if !state.status.is_empty() {
         ui.add_space(8.0);
         ui.weak(&state.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::NetHandle;
+    use crate::state::{Identity, MemberView, RoomView};
+
+    /// Размер окна, совпадающий с дефолтом клиента.
+    const WINDOW_WIDTH: f32 = 720.0;
+    const WINDOW_HEIGHT: f32 = 640.0;
+
+    fn test_app() -> RuporApp {
+        let state = Arc::new(Mutex::new(NetState::default()));
+        RuporApp::new(NetHandle::for_test(), Arc::clone(&state))
+    }
+
+    fn window_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(WINDOW_WIDTH, WINDOW_HEIGHT),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Отрисовать кадр приложения; вернуть, был ли нарисован хоть что-то.
+    /// Дельты текстур не нужны тесту: очищаем, чтобы деструктор не паниковал.
+    fn render(app: &mut RuporApp, ctx: &egui::Context) -> bool {
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let drawn = !output.shapes.is_empty();
+        output.drop_without_applying_deltas();
+        drawn
+    }
+
+    /// Отрисовать колонку с меткой и вернуть rect метки.
+    fn column_label_rect() -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut label_rect = None;
+        let output = ctx.run_ui(window_input(), |ui| {
+            column(ui, |ui| {
+                label_rect = Some(ui.label("x").rect);
+            });
+        });
+        output.drop_without_applying_deltas();
+        label_rect.expect("метка отрисована")
+    }
+
+    #[test]
+    fn column_is_centered_in_window() {
+        let rect = column_label_rect();
+        // Колонка шириной COLUMN_WIDTH центрирована: центр метки
+        // внутри неё совпадает с центром окна.
+        let expected = WINDOW_WIDTH / 2.0;
+        assert!(
+            (rect.center().x - expected).abs() < 0.5,
+            "центр колонки: {}, ожидалось {}",
+            rect.center().x,
+            expected
+        );
+    }
+
+    #[test]
+    fn card_starts_after_column_padding() {
+        let ctx = egui::Context::default();
+        let mut label_rect = None;
+        let output = ctx.run_ui(window_input(), |ui| {
+            column(ui, |ui| {
+                card(ui, |ui| {
+                    label_rect = Some(ui.label("x").rect);
+                });
+            });
+        });
+        output.drop_without_applying_deltas();
+        let rect = label_rect.expect("метка отрисована");
+        // Левый край колонки + внутренний отступ карточки.
+        let expected = (WINDOW_WIDTH - COLUMN_WIDTH) / 2.0 + CARD_PADDING as f32;
+        assert!(
+            (rect.min.x - expected).abs() < 0.5,
+            "левый край карточки: {}, ожидалось {}",
+            rect.min.x,
+            expected
+        );
+    }
+
+    #[test]
+    fn all_screens_render() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+
+        // Экран авторизации (дефолтное состояние).
+        assert!(render(&mut app, &ctx), "экран авторизации пуст");
+
+        // Лобби.
+        {
+            let mut state = app.state.lock().expect("net state lock");
+            state.connected = true;
+            state.identity = Some(Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+        }
+        assert!(render(&mut app, &ctx), "лобби пустое");
+
+        // Комната.
+        {
+            let mut state = app.state.lock().expect("net state lock");
+            state.room = Some(RoomView {
+                code: "ABC123".into(),
+                name: "Комната".into(),
+                members: vec![MemberView {
+                    user_id: 1,
+                    username: "tester".into(),
+                    muted: false,
+                }],
+            });
+        }
+        assert!(render(&mut app, &ctx), "комната пустая");
     }
 }

@@ -36,6 +36,15 @@ impl NetHandle {
     pub fn send(&self, cmd: UiCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
+
+    /// Handle без сетевого потока: приёмник сразу умирает,
+    /// команды никуда не доставляются. Только для тестов UI.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(cmd_rx);
+        Self { cmd_tx }
+    }
 }
 
 /// Запустить сетевой поток в отдельном потоке со своим рантаймом.

@@ -6,8 +6,14 @@
 //! персистентные данные.
 
 use std::path::Path;
+use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+/// Таймаут ожидания блокировки записи (SQLite сериализует писателей).
+/// Гонка параллельных регистраций ждёт завершения первой транзакции
+/// и затем получает ошибку уникальности вместо SQLITE_BUSY.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Ошибка подсистемы БД.
 #[derive(Debug, thiserror::Error)]
@@ -31,7 +37,8 @@ impl Db {
     pub async fn connect(path: &Path) -> Result<Self, DbError> {
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .busy_timeout(BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
@@ -43,5 +50,16 @@ impl Db {
     /// Пул подключений. Передаётся репозиториям как executor вне транзакций.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+}
+
+/// Нарушение UNIQUE-индекса: гонка записи проиграла уже записанной
+/// строке (например, две параллельные регистрации одного имени).
+pub fn is_unique_violation(error: &DbError) -> bool {
+    match error {
+        DbError::Sql(sqlx::Error::Database(db)) => {
+            db.kind() == sqlx::error::ErrorKind::UniqueViolation
+        }
+        _ => false,
     }
 }

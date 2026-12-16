@@ -30,6 +30,8 @@ pub fn router(container: Arc<ServerContainer>) -> Router {
 }
 
 /// Запустить сервер на указанном адресе.
+/// Адрес соединение прокидывается в обработчик через `ConnectInfo`
+/// (нужен антибрутфорсу по IP).
 pub async fn serve(container: Arc<ServerContainer>, bind_addr: SocketAddr) {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -38,7 +40,10 @@ pub async fn serve(container: Arc<ServerContainer>, bind_addr: SocketAddr) {
             panic!("failed to bind {bind_addr}: {e}");
         });
     tracing::info!(%bind_addr, "server listening");
-    axum::serve(listener, router(container))
-        .await
-        .expect("server loop failed");
+    axum::serve(
+        listener,
+        router(container).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("server loop failed");
 }

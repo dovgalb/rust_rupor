@@ -2,4 +2,4 @@
 
 mod auth;
 
-pub use auth::AuthView;
+pub use auth::{AuthMode, AuthView};

@@ -3,9 +3,11 @@
 //!
 //! Сессия: аутентификация первым сообщением → цикл событий соединения,
 //! команд UI и закодированных кадров → очистка состояния. Токен живёт
-//! во внутреннем состоянии и в UI не попадает; переподключение выполняется
-//! по нему же. Обработчики комнат и голоса вынесены в соответствующие
-//! приложения; здесь только маршрутизация и итоги сессии.
+//! во внутреннем состоянии как пара с адресом сервера и в UI не
+//! попадает: переподключение возможно только по действующему токену
+//! к исходному адресу. Обработчики комнат и голоса вынесены в
+//! соответствующие приложения; здесь только маршрутизация и итоги
+//! сессии ([`SessionEnd`]).
 
 use std::sync::Arc;
 
@@ -20,6 +22,25 @@ use crate::apps::channels::{commands, events};
 use crate::infrastructure::session::NetSession;
 use crate::infrastructure::state::{StateStore, UiCommand};
 use crate::infrastructure::transport::{TransportEvent, TransportFactory};
+
+/// Причина завершения сессии: определяет итоговое состояние
+/// (что очищается) и статусную строку.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// Обрыв соединения: личность и токен сохранены, переподключение
+    /// по токену к исходному адресу возможно.
+    Disconnect,
+    /// Пользователь вышел: личность и токен очищены, экран входа.
+    Logout,
+    /// Токен недействителен или истёк: личность и токен очищены,
+    /// экран входа без цикла повторов.
+    Invalid,
+    /// Пароль изменён: все сессии отозваны, требуется повторный вход.
+    PasswordChanged,
+    /// Сокет вытеснен другим входом: токен действителен (не отозван),
+    /// переподключение возможно как явное действие пользователя.
+    Replaced,
+}
 
 /// Зависимости сетевого цикла: состояние, транспорт, управление звуком.
 pub struct SessionDeps {
@@ -66,8 +87,10 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<UiCommand>, deps: SessionDeps) {
                 run_session(&mut cmd_rx, &deps, server, first).await;
             }
             UiCommand::Reconnect => {
-                // Токен и адрес последней сессии — во внутреннем
-                // состоянии; UI их не передаёт.
+                // Токен и адрес исходной сессии — во внутреннем
+                // состоянии (пара «адрес, выдавший токен»); UI их
+                // не передаёт. Смена адреса в форме входа токен
+                // прежнего сервера не отправляет.
                 let (server, token) = deps.state.read(|st| (st.server.clone(), st.token.clone()));
                 match token {
                     Some(token) => {
@@ -79,7 +102,7 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<UiCommand>, deps: SessionDeps) {
                     }
                     None => {
                         deps.state.update(|st| {
-                            st.error = Some("Сессия истекла, войдите заново".into());
+                            st.error = Some("Сессия недействительна, войдите заново".into());
                         });
                     }
                 }
@@ -89,17 +112,19 @@ pub async fn run(mut cmd_rx: UnboundedReceiver<UiCommand>, deps: SessionDeps) {
     }
 }
 
-/// Одна сессия: аутентификация → цикл сообщений до обрыва → итоги.
+/// Одна сессия: аутентификация → цикл сообщений до завершения → итоги.
 async fn run_session(
     cmd_rx: &mut UnboundedReceiver<UiCommand>,
     deps: &SessionDeps,
     server: String,
     first: ClientMessage,
 ) {
-    // Адрес запоминается: используется переподключением.
-    deps.state.update(|st| st.server = server.clone());
-
-    // 1. Соединение.
+    // 1. Соединение. Форма входа заблокирована, пока идёт попытка.
+    deps.state.update(|st| {
+        st.connecting = true;
+        st.error = None;
+        st.status = String::new();
+    });
     let transport = match (deps.transport)(&server).await {
         Ok(transport) => transport,
         Err(e) => {
@@ -115,21 +140,19 @@ async fn run_session(
         return;
     }
 
-    // 3. Цикл сессии.
-    let mut disconnected = false;
-    while !disconnected {
+    // 3. Цикл сессии. Завершение — с причиной ([`SessionEnd`]).
+    let mut end = None;
+    while end.is_none() {
         // Борроу по непересекающимся полям: событие соединения и кадр
         // из аудиокольца должны сосуществовать в одном select.
         tokio::select! {
             event = session.transport.next_event() => {
-                disconnected = on_transport_event(&mut session, event, deps).await;
+                end = on_transport_event(&mut session, event, &server, deps).await;
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(cmd) => {
-                        if handle_ui_command(&mut session, cmd, deps).await {
-                            disconnected = true;
-                        }
+                        end = handle_ui_command(&mut session, cmd, deps).await;
                     }
                     None => return, // UI завершил работу
                 }
@@ -141,111 +164,147 @@ async fn run_session(
             }
         }
     }
+    let end = end.unwrap_or(SessionEnd::Disconnect);
 
-    // 4. Итоги сессии: звук выключен, состояние очищено.
+    // 4. Итоги сессии: звук выключен, состояние — по причине
+    // завершения (кто очищается, какой статус показать).
     deps.audio.stop();
-    let logout = session.logout_requested();
     deps.state.update(|st| {
         st.connected = false;
+        st.connecting = false;
         st.room = None;
         st.speaking.clear();
-        if logout {
-            // Разлогин: возвращаемся на экран авторизации.
-            st.identity = None;
-            st.token = None;
-            st.status = "Вы вышли из системы".into();
-        } else {
-            st.status = "Соединение потеряно".into();
+        match end {
+            SessionEnd::Logout => {
+                // Разлогин: возвращаемся на экран авторизации.
+                st.identity = None;
+                st.token = None;
+                st.status = "Вы вышли из системы".into();
+            }
+            SessionEnd::Invalid => {
+                // Токен недействителен: очистка и экран входа,
+                // переподключение невозможно (без цикла повторов).
+                st.identity = None;
+                st.token = None;
+                st.status = "Сессия завершена, войдите заново".into();
+            }
+            SessionEnd::PasswordChanged => {
+                // Все сессии отозваны сменой пароля: экран входа.
+                st.identity = None;
+                st.token = None;
+                st.status = "Пароль изменён, войдите заново".into();
+            }
+            SessionEnd::Replaced => {
+                // Вытеснение сокета: токен действителен, но соединение
+                // занято другим устройством. Возврат — явное
+                // действие («Переподключиться» в лобби).
+                st.status = "Выполнен вход с другого устройства".into();
+            }
+            SessionEnd::Disconnect => {
+                // Обрыв: личность и токен сохранены, переподключение
+                // по токену к исходному адресу возможно.
+                st.status = "Соединение потеряно".into();
+            }
         }
     });
 }
 
-/// Обработать событие соединения. Возвращает «соединение завершено».
+/// Обработать событие соединения. `Some(reason)` — сессия завершена.
 async fn on_transport_event(
     session: &mut NetSession,
     event: TransportEvent,
+    server: &str,
     deps: &SessionDeps,
-) -> bool {
+) -> Option<SessionEnd> {
     match event {
         TransportEvent::Text(text) => {
             match serde_json::from_str::<ServerMessage>(text.as_str()) {
-                Ok(msg) => on_server_message(session, msg, deps).await,
+                Ok(msg) => on_server_message(session, msg, server, deps).await,
                 // Мусор вместо JSON: игнорируем, соединение живо.
-                Err(_) => false,
+                Err(_) => None,
             }
         }
         TransportEvent::Binary(data) => {
             audio_app::handlers::on_binary_frame(&data, deps);
-            false
+            None
         }
-        TransportEvent::Closed => true,
+        TransportEvent::Closed => Some(SessionEnd::Disconnect),
     }
 }
 
 /// Сообщения сервера внутри сессии: авторизация — приложение auth,
-/// комнаты — приложение channels. Возвращает «соединение завершено».
+/// комнаты — приложение channels. `Some(reason)` — сессия завершена.
 async fn on_server_message(
     session: &mut NetSession,
     msg: ServerMessage,
+    server: &str,
     deps: &SessionDeps,
-) -> bool {
+) -> Option<SessionEnd> {
     match msg {
         ServerMessage::Ready {
             token,
             user_id,
             username,
         } => {
-            auth_handlers::on_ready(token, user_id, username, deps);
-            false
+            auth_handlers::on_ready(server, token, user_id, username, deps);
+            None
         }
         ServerMessage::Error { code } => auth_handlers::on_error(code, deps),
         ServerMessage::RoomState { room, members } => {
             events::on_room_state(session, room, members, deps);
-            false
+            None
         }
         ServerMessage::PeerJoined { member } => {
             events::on_peer_joined(deps, member);
-            false
+            None
         }
         ServerMessage::PeerLeft { user_id } => {
             events::on_peer_left(deps, user_id);
-            false
+            None
         }
         ServerMessage::PeerMuted { user_id, muted } => {
             events::on_peer_muted(deps, user_id, muted);
-            false
+            None
+        }
+        ServerMessage::PasswordChanged {} => {
+            // Смена пароля выполнена: сервер отозвал все сессии и
+            // закрывает соединение. Требуется повторный вход.
+            Some(SessionEnd::PasswordChanged)
         }
     }
 }
 
-/// Команда из UI. Возвращает «соединение завершено» (logout).
-async fn handle_ui_command(session: &mut NetSession, cmd: UiCommand, deps: &SessionDeps) -> bool {
+/// Команда из UI. `Some(reason)` — сессия завершена (logout).
+async fn handle_ui_command(
+    session: &mut NetSession,
+    cmd: UiCommand,
+    deps: &SessionDeps,
+) -> Option<SessionEnd> {
     match cmd {
         UiCommand::CreateRoom { name } => {
             commands::create_room(session, name).await;
-            false
+            None
         }
         UiCommand::JoinRoom { code } => {
             commands::join_room(session, code).await;
-            false
+            None
         }
         UiCommand::LeaveRoom => {
             commands::leave_room(session, deps).await;
-            false
+            None
         }
         UiCommand::SetMuted(muted) => {
             audio_app::handlers::set_muted(session, muted, deps).await;
-            false
+            None
         }
         UiCommand::Logout => {
-            session.request_logout();
             let _ = session.send_message(&ClientMessage::Logout {}).await;
-            true
+            Some(SessionEnd::Logout)
         }
         // Команды подключения игнорируются внутри сессии.
         UiCommand::Connect { .. } | UiCommand::Reconnect => {
             deps.state.update(|st| st.status = "Уже подключено".into());
-            false
+            None
         }
     }
 }
@@ -254,6 +313,7 @@ async fn handle_ui_command(session: &mut NetSession, cmd: UiCommand, deps: &Sess
 fn fail(deps: &SessionDeps, text: &str) {
     deps.state.update(|st| {
         st.connected = false;
+        st.connecting = false;
         st.error = Some(text.into());
         st.status = String::new();
     });

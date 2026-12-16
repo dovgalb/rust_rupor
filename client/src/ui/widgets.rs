@@ -60,12 +60,13 @@ pub fn text_field(ui: &mut Ui, buf: &mut String, hint: &str) {
     );
 }
 
-/// Поле ввода пароля на всю ширину колонки.
-pub fn password_field(ui: &mut Ui, buf: &mut String, hint: &str) {
+/// Поле ввода пароля на всю ширину колонки. `masked` — скрывать
+/// ввод (показ переключается на экране авторизации).
+pub fn password_field(ui: &mut Ui, buf: &mut String, hint: &str, masked: bool) {
     ui.add(
         egui::TextEdit::singleline(buf)
             .hint_text(hint)
-            .password(true)
+            .password(masked)
             .desired_width(ui.available_width()),
     );
 }

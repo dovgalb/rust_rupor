@@ -1,11 +1,17 @@
-//! Экран авторизации: сервер, имя, пароль; вход или регистрация.
+//! Экран авторизации: отдельные режимы «Вход» и «Регистрация».
 //!
 //! Представление рисует экран и формирует намерение пользователя
 //! ([`UiCommand::Connect`]); отправку в сетевой поток выполняет
 //! оболочка. Поля формы живут внутри представления: пароль остаётся
-//! в UI-потоке и в разделяемое состояние не попадает.
+//! в UI-потоке и в разделяемое состояние не попадает, а после отправки
+//! формы секреты очищаются.
+//!
+//! Удобства формы (этап 03): подтверждение пароля при регистрации,
+//! показ и скрытие пароля, подсказки по правилам (лимиты продублированы
+//! с сервером), отправка по Enter, состояние ожидания и защита от
+//! повторного нажатия.
 
-use eframe::egui::{RichText, Ui};
+use eframe::egui::{Key, RichText, Ui};
 
 use crate::infrastructure::state::{ClientSnapshot, UiCommand};
 use crate::ui::theme;
@@ -13,14 +19,29 @@ use crate::ui::widgets::{
     caption, card, column, password_field, primary_button, status_area, text_field,
 };
 
-/// Адрес сервера по умолчанию (сервер и клиент на одной машине;
-/// к LAN-IP FortiClient packet filter не пропускает, loopback работает).
+/// Адрес сервера по умолчанию: локальная разработка — `ws://` до
+/// обратного прокси с TLS. Внешний адрес подключается как `wss://`
+/// с проверкой сертификата (см. `RUN_CLIENT.md`).
 const DEFAULT_SERVER: &str = "ws://127.0.0.1:8080/ws";
 
+/// Режим формы: вход по существующему аккаунту или регистрация.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    Login,
+    Register,
+}
+
 pub struct AuthView {
-    server: String,
-    username: String,
-    password: String,
+    // Поля pub(crate): юнит-тесты формы внутри крейта заполняют
+    // их напрямую без эмуляции кликов по полям.
+    pub(crate) server: String,
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) password_confirm: String,
+    pub(crate) mode: AuthMode,
+    pub(crate) show_password: bool,
+    /// Ошибка локальной проверки формы (до отправки).
+    pub(crate) form_error: Option<String>,
 }
 
 impl AuthView {
@@ -29,11 +50,15 @@ impl AuthView {
             server: DEFAULT_SERVER.into(),
             username: String::new(),
             password: String::new(),
+            password_confirm: String::new(),
+            mode: AuthMode::Login,
+            show_password: false,
+            form_error: None,
         }
     }
 
     /// Нарисовать экран и вернуть намерение пользователя, если оно
-    /// сформировано (нажата кнопка входа или регистрации).
+    /// сформировано (нажата кнопка или Enter при действующей форме).
     pub fn draw(&mut self, ui: &mut Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
         let mut intent = None;
         column(ui, |ui| {
@@ -44,8 +69,11 @@ impl AuthView {
             ui.add_space(32.0);
 
             card(ui, |ui| {
+                self.draw_mode_tabs(ui);
+                ui.add_space(12.0);
+
                 caption(ui, "СЕРВЕР");
-                text_field(ui, &mut self.server, "ws://host:port");
+                text_field(ui, &mut self.server, "ws://host:port или wss://host:port");
                 ui.add_space(12.0);
 
                 caption(ui, "ИМЯ ПОЛЬЗОВАТЕЛЯ");
@@ -53,17 +81,51 @@ impl AuthView {
                 ui.add_space(12.0);
 
                 caption(ui, "ПАРОЛЬ");
-                password_field(ui, &mut self.password, "минимум 8 символов");
+                password_field(
+                    ui,
+                    &mut self.password,
+                    "от 8 до 128 символов",
+                    !self.show_password,
+                );
+                ui.toggle_value(&mut self.show_password, "Показать пароль");
+                if self.mode == AuthMode::Register {
+                    ui.add_space(12.0);
+                    caption(ui, "ПОДТВЕРЖДЕНИЕ ПАРОЛЯ");
+                    password_field(
+                        ui,
+                        &mut self.password_confirm,
+                        "повторите пароль",
+                        !self.show_password,
+                    );
+                }
                 ui.add_space(16.0);
 
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "Войти").clicked() {
-                        intent = Some(self.connect(false));
-                    }
-                    if ui.button("Зарегистрироваться").clicked() {
-                        intent = Some(self.connect(true));
-                    }
-                });
+                if let Some(error) = &self.form_error {
+                    ui.colored_label(theme::ERROR, error.as_str());
+                    ui.add_space(8.0);
+                }
+
+                // Отправка по клику или Enter. За один кадр — одна
+                // отправка: сфокусированная кнопка активируется Enter'ом
+                // самим egui, поэтому оба источника объединяются в одно
+                // намерение. Повторное нажатие заблокировано состоянием
+                // ожидания (`connecting`).
+                let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                let label = if snapshot.connecting {
+                    "Подключение..."
+                } else if self.mode == AuthMode::Login {
+                    "Войти"
+                } else {
+                    "Зарегистрироваться"
+                };
+                let clicked = ui
+                    .add_enabled_ui(!snapshot.connecting, |ui| {
+                        primary_button(ui, label).clicked()
+                    })
+                    .inner;
+                if (enter_pressed || clicked) && !snapshot.connecting {
+                    intent = self.submit();
+                }
             });
 
             status_area(ui, snapshot);
@@ -71,14 +133,81 @@ impl AuthView {
         intent
     }
 
-    /// Войти или зарегистрироваться текущими значениями формы.
-    fn connect(&self, register: bool) -> UiCommand {
-        UiCommand::Connect {
+    /// Вкладки режимов «Вход» / «Регистрация».
+    fn draw_mode_tabs(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.mode == AuthMode::Login, "Вход")
+                .clicked()
+            {
+                self.set_mode(AuthMode::Login);
+            }
+            if ui
+                .selectable_label(self.mode == AuthMode::Register, "Регистрация")
+                .clicked()
+            {
+                self.set_mode(AuthMode::Register);
+            }
+        });
+    }
+
+    /// Переключить режим: ошибка формы и подтверждение пароля
+    /// относятся к предыдущему режиму.
+    fn set_mode(&mut self, mode: AuthMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.form_error = None;
+            if mode == AuthMode::Login {
+                self.password_confirm.clear();
+            }
+        }
+    }
+
+    /// Проверить форму и сформировать намерение подключения.
+    /// Недействительная форма — ошибка без отправки (ограничения
+    /// продублированы с сервером для удобства). Секреты очищаются
+    /// после успешной отправки: пароль не остаётся в форме и не
+    /// отправляется повторно случайным нажатием.
+    fn submit(&mut self) -> Option<UiCommand> {
+        if self.server.trim().is_empty() {
+            self.form_error = Some("Укажите адрес сервера".into());
+            return None;
+        }
+        if let Err(error) = protocol::validate_username(&self.username) {
+            self.form_error = Some(form_error_text(error).into());
+            return None;
+        }
+        if let Err(error) = protocol::validate_password(&self.password) {
+            self.form_error = Some(form_error_text(error).into());
+            return None;
+        }
+        if self.mode == AuthMode::Register && self.password != self.password_confirm {
+            self.form_error = Some("Пароли не совпадают".into());
+            return None;
+        }
+
+        self.form_error = None;
+        let password = self.password.clone();
+        self.password.clear();
+        self.password_confirm.clear();
+        Some(UiCommand::Connect {
             server: self.server.trim().into(),
             username: self.username.clone(),
-            password: self.password.clone(),
-            register,
+            password,
+            register: self.mode == AuthMode::Register,
+        })
+    }
+}
+
+/// Текст ошибки локальной проверки формы (тот же смысл, что у кодов
+/// сервера, но для формы до отправки).
+fn form_error_text(error: protocol::ErrorCode) -> &'static str {
+    match error {
+        protocol::ErrorCode::InvalidUsername => {
+            "Имя пользователя: 3–32 символа без управляющих символов"
         }
+        protocol::ErrorCode::InvalidPassword => "Пароль: от 8 до 128 символов",
+        _ => "Некорректные данные формы",
     }
 }
 

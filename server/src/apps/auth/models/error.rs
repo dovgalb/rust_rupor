@@ -16,6 +16,8 @@ pub enum AuthError {
     BadPassword,
     #[error("session token is not valid")]
     Unauthenticated,
+    #[error("user no longer exists")]
+    UserMissing,
     #[error("failed to hash password: {0}")]
     Hash(#[from] SecurityError),
     #[error("storage failure: {0}")]

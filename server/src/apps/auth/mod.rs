@@ -10,5 +10,5 @@ pub mod uow;
 pub use handlers::AuthHandler;
 pub use models::{AuthError, AuthOutcome, Identity};
 pub use repositories::{SessionRepository, UserRepository};
-pub use services::{LoginService, RegistrationService, SessionService};
+pub use services::{ChangePasswordService, LoginService, RegistrationService, SessionService};
 pub use uow::AuthUnitOfWork;

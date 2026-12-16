@@ -106,6 +106,9 @@ pub struct TestTransportHandle {
     queue: Arc<Mutex<VecDeque<TransportEvent>>>,
     sent_text: Arc<Mutex<Vec<String>>>,
     sent_binary: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Адреса, к которым клиент подключался: проверка привязки
+    /// токена к исходному адресу сервера.
+    dialed: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestTransportHandle {
@@ -114,20 +117,24 @@ impl TestTransportHandle {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             sent_text: Arc::new(Mutex::new(Vec::new())),
             sent_binary: Arc::new(Mutex::new(Vec::new())),
+            dialed: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     /// Фабрика транспорта для контейнера: каждое соединение читает
-    /// из общей очереди событий.
+    /// из общей очереди событий; адрес dial'а записывается.
     pub fn factory(&self) -> TransportFactory {
         let queue = self.queue.clone();
         let sent_text = self.sent_text.clone();
         let sent_binary = self.sent_binary.clone();
-        Arc::new(move |_url: &str| {
+        let dialed = self.dialed.clone();
+        Arc::new(move |url: &str| {
             let queue = queue.clone();
             let sent_text = sent_text.clone();
             let sent_binary = sent_binary.clone();
+            let dialed = dialed.clone();
             Box::pin(async move {
+                dialed.lock().expect("dialed lock").push(url.to_string());
                 let transport = TestTransport::new(queue, sent_text, sent_binary);
                 Ok(Box::new(transport) as Box<dyn Transport>)
             })
@@ -161,6 +168,11 @@ impl TestTransportHandle {
 
     pub fn binary_frames(&self) -> Vec<Vec<u8>> {
         self.sent_binary.lock().expect("sent lock").clone()
+    }
+
+    /// Адреса серверов, к которым клиент подключался (по порядку).
+    pub fn dialed(&self) -> Vec<String> {
+        self.dialed.lock().expect("dialed lock").clone()
     }
 }
 
@@ -377,6 +389,11 @@ impl Harness {
     /// Бинарные кадры, которые клиент отправил серверу.
     pub fn binary_frames(&self) -> Vec<Vec<u8>> {
         self.transport.binary_frames()
+    }
+
+    /// Адреса серверов, к которым клиент подключался (по порядку).
+    pub fn dialed(&self) -> Vec<String> {
+        self.transport.dialed()
     }
 
     pub fn sent_contains(&self, msg: &ClientMessage) -> bool {

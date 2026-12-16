@@ -1,20 +1,32 @@
-//! Обработчики авторизации: события `ready` и `error` сетевого потока.
+//! Обработчики авторизации: события `ready` и `error` сетевого потока
+//! и решение о судьбе сессии при каждой ошибке.
 
 use protocol::ErrorCode;
 
-use super::session::SessionDeps;
+use super::session::{SessionDeps, SessionEnd};
 use crate::infrastructure::state::Identity;
 
 /// Успешная авторизация (`ready`): соединение установлено, личность
-/// известна. Токен сохраняется во внутреннем состоянии для
-/// переподключения; в снимок для UI он не попадает.
-pub fn on_ready(token: Option<String>, user_id: u64, username: String, deps: &SessionDeps) {
+/// известна. Токен и адрес сервера сохраняются во внутреннее
+/// состояние как пара: переподключение возможно только к адресу,
+/// выдавшему токен. В снимок для UI секреты не попадают.
+pub fn on_ready(
+    server: &str,
+    token: Option<String>,
+    user_id: u64,
+    username: String,
+    deps: &SessionDeps,
+) {
     deps.state.update(|st| {
+        // Адрес обновляется только при успешной авторизации: неудачная
+        // попытка подключения к другому адресу не переносит токен.
+        st.server = server.to_string();
         if let Some(token) = token {
             // register/login: новая сессия, запоминаем токен.
             st.token = Some(token);
         }
         st.connected = true;
+        st.connecting = false;
         st.identity = Some(Identity { user_id, username });
         st.room = None;
         st.muted = false;
@@ -24,27 +36,44 @@ pub fn on_ready(token: Option<String>, user_id: u64, username: String, deps: &Se
     });
 }
 
-/// Ошибка сервера (`error`): человекочитаемый текст в состояние.
-/// Возвращает «соединение завершено»: невалидная сессия
-/// (`unauthenticated`) означает, что сервер закрывает сокет.
-pub fn on_error(code: ErrorCode, deps: &SessionDeps) -> bool {
+/// Ошибка сервера (`error`): человекочитаемый текст в состояние и
+/// решение о соединении.
+///
+/// Семантика кодов (этап 03):
+/// - `unauthenticated`, `session_expired` — токен недействителен:
+///   сессия завершается, токен и личность очищаются, экран входа
+///   без цикла повторов;
+/// - `session_replaced` — вытеснение сокета: токен действителен,
+///   соединение закрывается, но переподключение по токену возможно
+///   (явное действие пользователя);
+/// - остальные коды — ошибка показана, соединение живо.
+pub fn on_error(code: ErrorCode, deps: &SessionDeps) -> Option<SessionEnd> {
     let text = error_text(code);
     deps.state.update(|st| st.error = Some(text.into()));
-    code == ErrorCode::Unauthenticated
+    match code {
+        ErrorCode::Unauthenticated | ErrorCode::SessionExpired => Some(SessionEnd::Invalid),
+        ErrorCode::SessionReplaced => Some(SessionEnd::Replaced),
+        _ => None,
+    }
 }
 
 /// Человекочитаемый текст кода ошибки сервера.
+/// Различает недоступность сервера (текст транспорта), ошибку версии
+/// протокола и неверные данные (этап 03, п. 1).
 fn error_text(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::Unauthenticated => "Сессия недействительна, войдите заново",
+        ErrorCode::SessionExpired => "Срок действия сессии истёк, войдите заново",
+        ErrorCode::SessionReplaced => "Войти с этого аккаунта выполнено другое устройство",
+        ErrorCode::TooManyRequests => "Слишком много попыток, подождите минуту",
         ErrorCode::BadPassword => "Неверный username или пароль",
         ErrorCode::UsernameTaken => "Username уже занят",
         ErrorCode::InvalidUsername => "Username: 3–32 символа без управляющих символов",
-        ErrorCode::InvalidPassword => "Пароль: минимум 8 символов",
+        ErrorCode::InvalidPassword => "Пароль: от 8 до 128 символов",
         ErrorCode::RoomNotFound => "Комната с таким кодом не найдена",
         ErrorCode::RoomFull => "Комната заполнена (максимум 8 участников)",
         ErrorCode::InvalidRoomName => "Некорректное имя комнаты",
-        ErrorCode::UnsupportedVersion => "Версия протокола не поддерживается сервером",
+        ErrorCode::UnsupportedVersion => "Сервер не поддерживает версию клиента, обновите клиент",
         ErrorCode::InvalidMessage => "Сервер отклонил сообщение",
         ErrorCode::Internal => "Внутренняя ошибка сервера",
     }
@@ -73,15 +102,22 @@ mod tests {
     #[test]
     fn ready_stores_identity_and_token_for_reconnect() {
         let deps = deps();
-        on_ready(Some("token-123".into()), 7, "anya".into(), &deps);
+        on_ready(
+            "ws://server-a/ws",
+            Some("token-123".into()),
+            7,
+            "anya".into(),
+            &deps,
+        );
         let snapshot = deps.state.snapshot();
         assert!(snapshot.connected);
         assert_eq!(snapshot.identity.as_ref().map(|id| id.user_id), Some(7));
         assert_eq!(snapshot.status, "Подключено");
-        // Токен сохранён внутри (для переподключения), но не в снимке.
+        // Токен и адрес сохранены внутри (пара для переподключения),
+        // но не в снимке.
         assert_eq!(
-            deps.state.read(|st| st.token.clone()).as_deref(),
-            Some("token-123")
+            deps.state.read(|st| (st.token.clone(), st.server.clone())),
+            (Some("token-123".into()), "ws://server-a/ws".into())
         );
         assert!(!serde_json::to_string(&snapshot)
             .expect("serialize")
@@ -91,8 +127,11 @@ mod tests {
     #[test]
     fn ready_without_token_keeps_previous() {
         let deps = deps();
-        deps.state.update(|st| st.token = Some("old".into()));
-        on_ready(None, 7, "anya".into(), &deps);
+        deps.state.update(|st| {
+            st.token = Some("old".into());
+            st.server = "ws://old/ws".into();
+        });
+        on_ready("ws://old/ws", None, 7, "anya".into(), &deps);
         assert_eq!(
             deps.state.read(|st| st.token.clone()).as_deref(),
             Some("old")
@@ -100,23 +139,34 @@ mod tests {
     }
 
     #[test]
-    fn unauthenticated_error_ends_session() {
+    fn invalid_token_errors_end_session() {
+        for code in [ErrorCode::Unauthenticated, ErrorCode::SessionExpired] {
+            let deps = deps();
+            assert!(matches!(on_error(code, &deps), Some(SessionEnd::Invalid)));
+            assert!(deps.state.read(|st| st.error.clone()).is_some());
+        }
+    }
+
+    #[test]
+    fn replaced_error_ends_session_but_keeps_token_semantics() {
         let deps = deps();
-        assert!(on_error(ErrorCode::Unauthenticated, &deps));
-        assert_eq!(
-            deps.state.read(|st| st.error.clone()).as_deref(),
-            Some("Сессия недействительна, войдите заново")
-        );
+        // Вытеснение: соединение завершается, но решение о чистке
+        // токена принимает итог сессии (токен действителен).
+        assert!(matches!(
+            on_error(ErrorCode::SessionReplaced, &deps),
+            Some(SessionEnd::Replaced)
+        ));
     }
 
     #[test]
     fn other_errors_keep_session_alive() {
         let deps = deps();
-        assert!(!on_error(ErrorCode::RoomFull, &deps));
-        assert!(!on_error(ErrorCode::BadPassword, &deps));
+        assert!(on_error(ErrorCode::RoomFull, &deps).is_none());
+        assert!(on_error(ErrorCode::BadPassword, &deps).is_none());
+        assert!(on_error(ErrorCode::TooManyRequests, &deps).is_none());
         assert_eq!(
             deps.state.read(|st| st.error.clone()).as_deref(),
-            Some("Неверный username или пароль")
+            Some("Слишком много попыток, подождите минуту")
         );
     }
 }

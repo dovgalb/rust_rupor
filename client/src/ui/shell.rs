@@ -236,6 +236,9 @@ mod tests {
         let ctx = egui::Context::default();
         let (handle, mut cmd_rx) = NetHandle::channel();
         let mut app = test_app_with(handle);
+        // Действительная форма: экран отправляет данные после проверки.
+        app.auth.username = "anya".into();
+        app.auth.password = "password123".into();
 
         // Кадр 1: найти кнопку «Войти» (самая верхняя акцентная).
         let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
@@ -257,6 +260,136 @@ mod tests {
             ),
             "ожидался вход, получено: {cmd:?}"
         );
+    }
+
+    #[test]
+    fn auth_register_mode_sends_register_command() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        app.auth.mode = crate::apps::auth::views::AuthMode::Register;
+        app.auth.username = "anya".into();
+        app.auth.password = "password123".into();
+        app.auth.password_confirm = "password123".into();
+
+        // Кадр 1: в режиме регистрации главная кнопка — «Зарегистрироваться».
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let center = top_accent_button_center(&output).expect("кнопка регистрации найдена");
+        output.drop_without_applying_deltas();
+
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        let cmd = cmd_rx.try_recv().expect("команда отправлена");
+        assert!(
+            matches!(cmd, UiCommand::Connect { register: true, .. }),
+            "ожидалась регистрация, получено: {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn auth_invalid_form_does_not_send() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        // Пустая форма: локальная проверка отклоняет отправку.
+
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let center = top_accent_button_center(&output).expect("кнопка «Войти» найдена");
+        output.drop_without_applying_deltas();
+
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "пустая форма не должна отправляться"
+        );
+        assert!(app.auth.form_error.is_some(), "ошибка формы показана");
+    }
+
+    #[test]
+    fn auth_register_requires_matching_confirmation() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        app.auth.mode = crate::apps::auth::views::AuthMode::Register;
+        app.auth.username = "anya".into();
+        app.auth.password = "password123".into();
+        app.auth.password_confirm = "other-password".into();
+
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let center = top_accent_button_center(&output).expect("кнопка найдена");
+        output.drop_without_applying_deltas();
+
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "расхождение паролей блокирует отправку"
+        );
+        assert_eq!(app.auth.form_error.as_deref(), Some("Пароли не совпадают"));
+    }
+
+    /// Кадр с нажатием Enter.
+    fn enter_input() -> egui::RawInput {
+        let mut input = window_input();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        input
+    }
+
+    #[test]
+    fn auth_enter_submits_and_clears_secrets() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        app.auth.username = "anya".into();
+        app.auth.password = "password123".into();
+
+        let output = ctx.run_ui(enter_input(), |ui| app.draw(ui));
+        output.drop_without_applying_deltas();
+        drop(ctx);
+
+        let cmd = cmd_rx.try_recv().expect("Enter отправил форму");
+        assert!(matches!(
+            cmd,
+            UiCommand::Connect {
+                register: false,
+                ..
+            }
+        ));
+        // Секреты очищены после отправки: повторное нажатие не
+        // отправит пароль повторно.
+        assert!(app.auth.password.is_empty());
+    }
+
+    #[test]
+    fn auth_connecting_blocks_resubmit() {
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        app.auth.username = "anya".into();
+        app.auth.password = "password123".into();
+        // Идёт попытка подключения: форма заблокирована.
+        app.state.update(|st| st.connecting = true);
+
+        let output = ctx.run_ui(enter_input(), |ui| app.draw(ui));
+        output.drop_without_applying_deltas();
+        drop(ctx);
+
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "повторная отправка заблокирована состоянием ожидания"
+        );
+        // Пароль не очищен: отправки не было.
+        assert_eq!(app.auth.password, "password123");
     }
 
     fn test_app_with(handle: NetHandle) -> RuporApp {

@@ -15,7 +15,10 @@ path = "src/main.rs"
 protocol = { path = "../protocol" }
 eframe = "0.38"
 tokio = { workspace = true }
-tokio-tungstenite = "0.29"
+# TLS для wss://: чистый Rust (rustls) с корнями Mozilla (webpki-roots).
+# Обоснование: внешний адрес обязан подключаться с проверкой сертификата;
+# rustls не требует системных зависимостей и работает в CI Windows.
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 futures-util = { workspace = true }
 cpal = "0.18"
 opus = "0.4"

@@ -1,16 +1,20 @@
 //! Хендлер приложения аутентификации: первое сообщение соединения
-//! (register/login/auth), logout и сопоставление ошибок предметной
-//! области с кодами ошибок протокола.
+//! (register/login/auth), logout, смена пароля, проверка действия
+//! сессии и сопоставление ошибок предметной области с кодами ошибок
+//! протокола.
 
 use protocol::{ClientMessage, ErrorCode};
 
 use crate::apps::auth::models::{AuthError, AuthOutcome};
-use crate::apps::auth::services::{LoginService, RegistrationService, SessionService};
+use crate::apps::auth::services::{
+    ChangePasswordService, LoginService, RegistrationService, SessionService,
+};
 
 pub struct AuthHandler {
     registration: RegistrationService,
     login: LoginService,
     sessions: SessionService,
+    change_password: ChangePasswordService,
 }
 
 impl AuthHandler {
@@ -18,11 +22,13 @@ impl AuthHandler {
         registration: RegistrationService,
         login: LoginService,
         sessions: SessionService,
+        change_password: ChangePasswordService,
     ) -> Self {
         Self {
             registration,
             login,
             sessions,
+            change_password,
         }
     }
 
@@ -67,6 +73,34 @@ impl AuthHandler {
         }
     }
 
+    /// Смена пароля в рамках сессии: проверка текущего пароля,
+    /// запись нового хэша и отзыв всех сессий пользователя.
+    /// Закрытие сокета — задача транспорта.
+    pub async fn on_change_password(
+        &self,
+        session_token: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), ErrorCode> {
+        match self
+            .change_password
+            .change(session_token, current_password, new_password)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(map_auth_error("change password", error)),
+        }
+    }
+
+    /// Действительна ли сессия соединения (не истекла, не отозвана).
+    /// Транспорт проверяет это перед командами и периодически.
+    pub async fn is_session_active(&self, token: &str) -> Result<bool, ErrorCode> {
+        self.sessions
+            .is_active(token)
+            .await
+            .map_err(|error| map_auth_error("session recheck", error))
+    }
+
     /// Повторная аутентификация внутри сессии игнорируется.
     pub fn on_repeated_auth(&self) {
         tracing::debug!("ignoring repeated auth message");
@@ -82,6 +116,12 @@ fn map_auth_error(context: &str, error: AuthError) -> ErrorCode {
         AuthError::UsernameTaken => ErrorCode::UsernameTaken,
         AuthError::BadPassword => ErrorCode::BadPassword,
         AuthError::Unauthenticated => ErrorCode::Unauthenticated,
+        AuthError::UserMissing => {
+            // Сессия есть, пользователя нет: состояние недостижимо
+            // (внешний ключ), но обрабатываем детерминированно.
+            tracing::error!("{context}: {error}");
+            ErrorCode::Internal
+        }
         AuthError::Hash(inner) => {
             tracing::error!("{context}: {inner}");
             ErrorCode::Internal

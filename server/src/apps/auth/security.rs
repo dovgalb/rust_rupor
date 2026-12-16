@@ -1,6 +1,12 @@
 //! Пароли (Argon2id) и сессии (случайный токен, в БД только SHA-256).
 //! Чистые функции без I/O; интеграционные проверки (хэш пароля,
 //! уникальность, токены) — в `server/tests/auth_flow.rs` через живой сервер.
+//!
+//! Асинхронные обёртки (`*_async`) выносят вычисление Argon2 в блокирующий
+//! пул потоков и ограничивают параллелизм семафором: лавина запросов
+//! не должна занимать рабочие потоки Tokio.
+
+use std::sync::OnceLock;
 
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -53,6 +59,38 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
     argon2()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+/// Число параллельных вычислений Argon2. Одно: вычисление тяжёлое и
+/// короткое, семафор не даёт лавине запросов занять все потоки.
+const ARGON2_PARALLELISM: usize = 1;
+
+fn argon2_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(ARGON2_PARALLELISM))
+}
+
+/// Асинхронный хэш пароля: вычисление в блокирующем пуле, параллелизм
+/// ограничен семафором. Ошибка пула (отмена/паника) — ошибка хэша.
+pub async fn hash_password_async(password: &str) -> Result<String, SecurityError> {
+    let owned = password.to_string();
+    let _permit = argon2_slots().acquire().await;
+    match tokio::task::spawn_blocking(move || hash_password(&owned)).await {
+        Ok(result) => result,
+        // Паника внутри spawn_blocking уже залогирована рантаймом.
+        Err(_) => Err(SecurityError::HashFailed),
+    }
+}
+
+/// Асинхронная проверка пароля: те же гарантии, что у [`verify_password`].
+pub async fn verify_password_async(password: &str, hash: &str) -> bool {
+    let password = password.to_string();
+    let hash = hash.to_string();
+    let _permit = argon2_slots().acquire().await;
+    // Сбой пула (отмена/паника) — пароль не подтверждён.
+    tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+        .await
+        .unwrap_or_default()
 }
 
 /// Сгенерировать токен сессии: 32 случайных байта в hex (для передачи по WS).

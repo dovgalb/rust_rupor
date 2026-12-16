@@ -4,27 +4,46 @@
 //! Одно соединение на клиента. Текстовые кадры — JSON ([protocol]),
 //! бинарные — только аудио: транспорт передаёт кадры в приложение audio,
 //! а обработкой команд занимаются хендлеры приложений.
+//!
+//! Защита соединения (этап 03): ограничение размера кадров,
+//! антибрутфорс по IP, периодическая и покомандная проверка действия
+//! сессии, различение вытеснения сокета и отзыва токена.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures_util::StreamExt;
 use protocol::{ClientMessage, ErrorCode, ServerMessage, PROTOCOL_VERSION};
 
+use crate::constants::MAX_WS_MESSAGE_BYTES;
 use crate::di::ServerContainer;
 use crate::infrastructure::connections::{out_channel, Connection, OutMessage, SocketContext};
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
+    connect_info: ConnectInfo<SocketAddr>,
     State(container): State<Arc<ServerContainer>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, container))
+    // Ограничение входных данных: одиночный кадр и собранное из
+    // фрагментов сообщение. Команды протокола — короткий JSON.
+    ws.max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, container, connect_info.0.ip()))
 }
 
-async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>) {
+async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: IpAddr) {
     let mut ws = socket;
+
+    // Антибрутфорс: при исчерпании окна лимита соединение закрывается
+    // до чтения первого сообщения.
+    if !container.rate_limit.allow(ip) {
+        send_error(&mut ws, ErrorCode::TooManyRequests).await;
+        return;
+    }
 
     // Фаза 1: первое сообщение — auth, register или login.
     let first = loop {
@@ -75,6 +94,12 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>) {
     let outcome = match container.auth.authenticate(first).await {
         Ok(outcome) => outcome,
         Err(code) => {
+            // Неудачные попытки идут в счётчик по IP: брутфорс
+            // ограничен, успешные входы легитимных пользователей
+            // за общим NAT не блокируют.
+            if counts_as_auth_failure(&code) {
+                container.rate_limit.record_failure(ip);
+            }
             send_error(&mut ws, code).await;
             return;
         }
@@ -113,9 +138,17 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>) {
     };
     tracing::info!(user_id = ctx.user_id, "client connected");
 
-    // Фаза 3: цикл сообщений. Чтение и рассылка — в одном select!;
-    // исходящие кадры копятся в `outgoing` и отправляются после него,
-    // чтобы не конфликтовать заимствованием с `ws.next()`.
+    // Периодическая проверка сессии: «молчащий» сокет (в том числе
+    // голосовой) закрывается при истечении или отзыве сессии.
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + container.session_recheck,
+        container.session_recheck,
+    );
+
+    // Фаза 3: цикл сообщений. Чтение, рассылка и повторная проверка
+    // сессии — в одном select!; исходящие кадры копятся в `outgoing`
+    // и отправляются после него, чтобы не конфликтовать заимствованием
+    // с `ws.next()`.
     loop {
         let mut outgoing: Vec<Message> = Vec::new();
         let mut close = false;
@@ -126,9 +159,18 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>) {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<ClientMessage>(text.as_str()) {
                             Ok(msg) => {
-                                let (responses, should_close) = route(&container, &ctx, msg).await;
-                                outgoing.extend(responses.into_iter().map(text_message));
-                                if should_close {
+                                // Покомандная проверка сессии: отозванная
+                                // или истёкшая сессия не выполняет команды,
+                                // в том числе от имени другого входа.
+                                if session_is_active(&container, &ctx).await {
+                                    let (responses, should_close) =
+                                        route(&container, &ctx, msg).await;
+                                    outgoing.extend(responses.into_iter().map(text_message));
+                                    if should_close {
+                                        close = true;
+                                    }
+                                } else {
+                                    outgoing.push(error_message(ErrorCode::SessionExpired));
                                     close = true;
                                 }
                             }
@@ -154,10 +196,19 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>) {
                         outgoing.push(Message::Binary(frame.into()));
                     }
                     Some(OutMessage::Kick) => {
+                        // Вытеснение: токен не отозван, но сокет
+                        // закрывается — клиент показывает причину.
+                        outgoing.push(error_message(ErrorCode::SessionReplaced));
                         outgoing.push(Message::Close(None));
                         close = true;
                     }
                     None => {}
+                }
+            }
+            _ = recheck.tick() => {
+                if !session_is_active(&container, &ctx).await {
+                    outgoing.push(error_message(ErrorCode::SessionExpired));
+                    close = true;
                 }
             }
         }
@@ -175,6 +226,28 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>) {
 
     detach_connection(&container, &connection, ctx.user_id);
     tracing::info!(user_id = ctx.user_id, "client disconnected");
+}
+
+/// Считается ли ошибка аутентификации неудачной попыткой для рейт-лимита.
+/// Ошибки сервера (`Internal`) и несовместимой версии клиента в счётчик
+/// не идут: виноват не клиент, блокировать его IP бессмысленно.
+fn counts_as_auth_failure(code: &ErrorCode) -> bool {
+    !matches!(code, ErrorCode::Internal | ErrorCode::UnsupportedVersion)
+}
+
+/// Действительна ли сессия соединения. Ошибка БД трактуется как
+/// «недействительна»: соединение закрывается отказоустойчиво.
+async fn session_is_active(container: &Arc<ServerContainer>, ctx: &SocketContext) -> bool {
+    let Some(token) = ctx.session_token.as_deref() else {
+        return false;
+    };
+    match container.auth.is_session_active(token).await {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::error!(user_id = ctx.user_id, "session recheck failed: {error:?}");
+            false
+        }
+    }
 }
 
 /// Маршрутизация команды аутентифицированного соединения
@@ -203,6 +276,31 @@ async fn route(
             container.auth.on_logout(ctx.session_token.as_deref()).await;
             (vec![], true)
         }
+        // Смена пароля: отзыв всех сессий выполняется сервисом;
+        // сокет закрывается с подтверждением, требуется повторный вход.
+        ClientMessage::ChangePassword {
+            current_password,
+            new_password,
+        } => match ctx.session_token.as_deref() {
+            Some(token) => {
+                match container
+                    .auth
+                    .on_change_password(token, &current_password, &new_password)
+                    .await
+                {
+                    Ok(()) => (vec![ServerMessage::PasswordChanged {}], true),
+                    Err(code) => (vec![ServerMessage::Error { code }], false),
+                }
+            }
+            // Сессия аутентифицированного соединения всегда имеет токен;
+            // ветка защитная.
+            None => (
+                vec![ServerMessage::Error {
+                    code: ErrorCode::Unauthenticated,
+                }],
+                true,
+            ),
+        },
         // Повторная аутентификация внутри сессии игнорируется приложением auth.
         ClientMessage::Auth { .. }
         | ClientMessage::Login { .. }

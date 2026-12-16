@@ -123,7 +123,62 @@ fn bad_password_shows_error_and_session_stays_alive() {
 }
 
 #[test]
-fn unauthenticated_error_ends_session() {
+fn unauthenticated_error_ends_session_and_clears_token() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::Error {
+        code: ErrorCode::Unauthenticated,
+    });
+    // Токен недействителен: экран входа, переподключение невозможно
+    // (итог без цикла повторов).
+    harness.wait(|h| h.snapshot().status == "Сессия завершена, войдите заново");
+    assert!(harness.snapshot().error.is_some());
+    assert_eq!(harness.snapshot().screen, Screen::Auth);
+    assert!(!harness.snapshot().can_reconnect);
+}
+
+#[test]
+fn session_expired_error_ends_session_and_clears_token() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::Error {
+        code: ErrorCode::SessionExpired,
+    });
+    // Истечение сессии на активном сокете: тот же итог, что и
+    // у недействительного токена.
+    harness.wait(|h| h.snapshot().status == "Сессия завершена, войдите заново");
+    assert_eq!(
+        harness.snapshot().error.as_deref(),
+        Some("Срок действия сессии истёк, войдите заново")
+    );
+    assert_eq!(harness.snapshot().screen, Screen::Auth);
+    assert!(!harness.snapshot().can_reconnect);
+}
+
+#[test]
+fn session_replaced_keeps_token_for_explicit_reconnect() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::Error {
+        code: ErrorCode::SessionReplaced,
+    });
+    // Вытеснение сокета отличается от отзыва токена: токен действителен,
+    // но соединение занято другим устройством. Возврат — явное
+    // действие пользователя («Переподключиться»).
+    harness.wait(|h| h.snapshot().status == "Выполнен вход с другого устройства");
+    assert_eq!(harness.snapshot().screen, Screen::Lobby);
+    assert!(harness.snapshot().can_reconnect);
+}
+
+#[test]
+fn password_changed_requires_relogin() {
+    let harness = harness_with_session("token-42", 7, "anya");
+    harness.push_server(&ServerMessage::PasswordChanged {});
+    // Смена пароля отзывает все сессии: экран входа, токен очищен.
+    harness.wait(|h| h.snapshot().status == "Пароль изменён, войдите заново");
+    assert_eq!(harness.snapshot().screen, Screen::Auth);
+    assert!(!harness.snapshot().can_reconnect);
+}
+
+#[test]
+fn too_many_requests_shows_error_and_session_stays_alive() {
     let harness = Harness::start();
     harness.commands(UiCommand::Connect {
         server: "ws://test.local/ws".into(),
@@ -132,11 +187,76 @@ fn unauthenticated_error_ends_session() {
         register: false,
     });
     harness.push_server(&ServerMessage::Error {
-        code: ErrorCode::Unauthenticated,
+        code: ErrorCode::TooManyRequests,
     });
-    // Сессия завершена: итоговый статус «соединение потеряно».
+    harness.wait(|h| {
+        h.snapshot()
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("Слишком много попыток"))
+    });
+    // Ошибка показана, соединение живо: успешный ready после неё
+    // переключает экран.
+    harness.push_server(&ServerMessage::Ready {
+        token: None,
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+}
+
+#[test]
+fn address_change_does_not_send_previous_server_token() {
+    let harness = Harness::start();
+    // Сессия на адресе A с токеном.
+    harness.commands(UiCommand::Connect {
+        server: "ws://server-a/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-a".into()),
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+    harness.close_connection();
     harness.wait(|h| h.snapshot().status == "Соединение потеряно");
-    assert!(harness.snapshot().error.is_some());
+
+    // Попытка входа на другой адрес B: неудачная.
+    harness.commands(UiCommand::Connect {
+        server: "ws://server-b/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+    });
+    harness.push_server(&ServerMessage::Error {
+        code: ErrorCode::BadPassword,
+    });
+    harness.close_connection();
+    harness.wait(|h| h.snapshot().status == "Соединение потеряно");
+
+    // Переподключение идёт только к адресу, выдавшему токен: смена
+    // адреса не отправляет токен прежнего сервера на новый.
+    harness.commands(UiCommand::Reconnect);
+    harness.wait(|h| {
+        h.sent().iter().any(|m| {
+            matches!(
+                m,
+                ClientMessage::Auth { token, .. } if token == "token-a"
+            )
+        })
+    });
+    assert_eq!(
+        harness.dialed(),
+        vec![
+            "ws://server-a/ws".to_string(),
+            "ws://server-b/ws".to_string(),
+            "ws://server-a/ws".to_string()
+        ],
+        "переподключение должно идти к исходному адресу"
+    );
 }
 
 #[test]

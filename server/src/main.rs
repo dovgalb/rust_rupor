@@ -14,9 +14,16 @@ async fn main() {
 
     let config = Config::from_env().expect("invalid configuration");
     // Единая точка сборки: подключение к БД, миграции и wiring слоёв.
-    let container = ServerContainer::connect(&config.db_path)
-        .await
-        .expect("failed to connect to the database");
+    // Срок действия сессий берётся из конфигурации (окружение).
+    let container = ServerContainer::connect_with(
+        &config.db_path,
+        server::di::SessionSettings {
+            ttl: config.session_ttl,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("failed to connect to the database");
 
     server::serve(Arc::new(container), config.bind_addr).await;
 }

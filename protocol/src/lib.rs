@@ -9,7 +9,13 @@ pub mod frame;
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола. Отправляется клиентом в первом сообщении.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// История версий:
+/// - 1 — базовый протокол MVP;
+/// - 2 — этап 03 refactor-промпта: смена пароля, коды ошибок сессий
+///   (`session_expired`, `session_replaced`, `too_many_requests`),
+///   ограничение длины пароля. Сервер отклоняет клиентов версии 1.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Минимальная длина username.
 pub const USERNAME_MIN_LEN: usize = 3;
@@ -17,6 +23,10 @@ pub const USERNAME_MIN_LEN: usize = 3;
 pub const USERNAME_MAX_LEN: usize = 32;
 /// Минимальная длина пароля.
 pub const PASSWORD_MIN_LEN: usize = 8;
+/// Максимальная длина пароля: ограничение размера входных данных.
+/// Значение завышено намеренно (OWASP: не запрещать длинные пароли),
+/// но ограничивает объём работы Argon2 и размер кадра.
+pub const PASSWORD_MAX_LEN: usize = 128;
 /// Максимальная длина имени комнаты.
 pub const ROOM_NAME_MAX_LEN: usize = 64;
 
@@ -40,6 +50,12 @@ pub enum ClientMessage {
     },
     /// Завершить сессию: сервер удаляет токен и закрывает сокет.
     Logout {},
+    /// Сменить пароль: проверяется текущий пароль, после смены
+    /// отзываются все сессии пользователя и требуется повторный вход.
+    ChangePassword {
+        current_password: String,
+        new_password: String,
+    },
     /// Создать комнату и войти в неё (текущую комнату атомарно покидает).
     CreateRoom { name: String },
     /// Войти в комнату по коду (текущую комнату атомарно покидает).
@@ -74,6 +90,9 @@ pub enum ServerMessage {
     PeerLeft { user_id: u64 },
     /// Изменился mute участника.
     PeerMuted { user_id: u64, muted: bool },
+    /// Пароль успешно изменён: все сессии пользователя отозваны,
+    /// сервер закрывает сокет, требуется повторный вход.
+    PasswordChanged {},
 }
 
 /// Информация о комнате.
@@ -98,6 +117,15 @@ pub struct RoomMember {
 pub enum ErrorCode {
     /// Токен отсутствует, невалиден или удалён (logout).
     Unauthenticated,
+    /// Сессия истекла или отозвана (смена пароля, истечение срока):
+    /// сервер закрывает соединение, требуется повторный вход.
+    SessionExpired,
+    /// Соединение вытеснено: тот же пользователь вошёл новой сессией.
+    /// Токен при этом не отозван, но сокет закрывается.
+    SessionReplaced,
+    /// Превышен частотный лимит попыток (антибрутфорс): сервер
+    /// закрывает соединение до следующего окна лимита.
+    TooManyRequests,
     /// Неверный пароль или пользователь не найден (без раскрытия деталей).
     BadPassword,
     /// Username уже занят (сравнение без учёта регистра).
@@ -140,10 +168,12 @@ pub fn validate_username(username: &str) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-/// Проверка пароля: минимум `PASSWORD_MIN_LEN` символов.
-/// Пробелы по краям сохраняются (пароль не нормализуется).
+/// Проверка пароля: от `PASSWORD_MIN_LEN` до `PASSWORD_MAX_LEN` символов.
+/// Пробелы по краям сохраняются (пароль не нормализуется — значимые
+/// пробелы части пароля).
 pub fn validate_password(password: &str) -> Result<(), ErrorCode> {
-    if password.chars().count() < PASSWORD_MIN_LEN {
+    let len = password.chars().count();
+    if !(PASSWORD_MIN_LEN..=PASSWORD_MAX_LEN).contains(&len) {
         Err(ErrorCode::InvalidPassword)
     } else {
         Ok(())
@@ -212,6 +242,16 @@ mod tests {
             Err(ErrorCode::InvalidPassword)
         );
         assert_eq!(validate_password(""), Err(ErrorCode::InvalidPassword));
+        // Верхняя граница: слишком длинные пароли отклоняются
+        // (ограничение размера входных данных).
+        assert!(validate_password(&"a".repeat(PASSWORD_MAX_LEN)).is_ok());
+        assert_eq!(
+            validate_password(&"a".repeat(PASSWORD_MAX_LEN + 1)),
+            Err(ErrorCode::InvalidPassword)
+        );
+        // Пробелы по краям значимы: пароль не нормализуется.
+        let padded = format!("  {}  ", "a".repeat(PASSWORD_MIN_LEN - 4));
+        assert!(validate_password(&padded).is_ok());
     }
 
     fn roundtrip_client(msg: &ClientMessage) {
@@ -243,6 +283,10 @@ mod tests {
             version: PROTOCOL_VERSION,
         });
         roundtrip_client(&ClientMessage::Logout {});
+        roundtrip_client(&ClientMessage::ChangePassword {
+            current_password: "secret123".into(),
+            new_password: "new-secret456".into(),
+        });
         roundtrip_client(&ClientMessage::CreateRoom {
             name: "lobby".into(),
         });
@@ -292,6 +336,7 @@ mod tests {
             user_id: 3,
             muted: true,
         });
+        roundtrip_server(&ServerMessage::PasswordChanged {});
     }
 
     #[test]
@@ -325,6 +370,18 @@ mod tests {
             "\"unauthenticated\""
         );
         assert_eq!(
+            serde_json::to_string(&ErrorCode::SessionExpired).expect("serialize"),
+            "\"session_expired\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::SessionReplaced).expect("serialize"),
+            "\"session_replaced\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::TooManyRequests).expect("serialize"),
+            "\"too_many_requests\""
+        );
+        assert_eq!(
             serde_json::to_string(&ErrorCode::RoomNotFound).expect("serialize"),
             "\"room_not_found\""
         );
@@ -332,6 +389,20 @@ mod tests {
             serde_json::to_string(&ErrorCode::Internal).expect("serialize"),
             "\"internal\""
         );
+    }
+
+    #[test]
+    fn protocol_version_is_v2_and_change_password_is_snake_case() {
+        assert_eq!(
+            PROTOCOL_VERSION, 2,
+            "несовместимое изменение — версия поднята"
+        );
+        let json = serde_json::to_string(&ClientMessage::ChangePassword {
+            current_password: "old-pass".into(),
+            new_password: "new-pass".into(),
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"change_password\""), "{json}");
     }
 
     #[test]

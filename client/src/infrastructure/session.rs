@@ -1,8 +1,10 @@
-//! Контекст одного соединения: транспорт, каналы закодированных
-//! аудиокадров и признак запрошенного выхода.
+//! Контекст одного соединения: транспорт и канал закодированных
+//! аудиокадров.
 //!
 //! Сессией управляет цикл в [`crate::apps::auth::session`]; обработчики
 //! приложений работают через этот контекст, не зная о транспорт-типах.
+//! Причину завершения сессии (выход, обрыв, отзыв токена) определяет
+//! сам цикл: [`crate::apps::auth::session::SessionEnd`].
 
 use protocol::ClientMessage;
 
@@ -15,7 +17,6 @@ pub struct NetSession {
     pub(crate) transport: Box<dyn Transport>,
     pub(crate) frames_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     frames_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    logout_requested: bool,
 }
 
 impl NetSession {
@@ -26,7 +27,6 @@ impl NetSession {
             transport,
             frames_rx,
             frames_tx,
-            logout_requested: false,
         }
     }
 
@@ -44,14 +44,5 @@ impl NetSession {
     /// Отправить бинарный кадр (закодированный аудиокадр).
     pub async fn send_binary(&mut self, frame: Vec<u8>) -> Result<(), TransportError> {
         self.transport.send_binary(frame).await
-    }
-
-    /// Запрошен ли logout (отличие «разлогин» от «обрыв»).
-    pub fn logout_requested(&self) -> bool {
-        self.logout_requested
-    }
-
-    pub fn request_logout(&mut self) {
-        self.logout_requested = true;
     }
 }

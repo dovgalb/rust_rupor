@@ -8,7 +8,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
@@ -19,9 +19,39 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use server::di::ServerContainer;
+use server::di::{ServerContainer, SessionSettings};
+use server::infrastructure::clock::Clock;
 
-static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+static DB_COUNTER: AtomicI64 = AtomicI64::new(0);
+
+/// Часы с управляемым unix-временем: проверка истечения сессии
+/// без ожидания реального времени.
+// Не все тестовые бинари используют часы.
+#[allow(dead_code)]
+pub struct ManualClock {
+    now: AtomicI64,
+}
+
+#[allow(dead_code)]
+impl ManualClock {
+    pub fn new(start_secs: i64) -> Self {
+        Self {
+            now: AtomicI64::new(start_secs),
+        }
+    }
+
+    /// Сдвинуть время вперёд (секунды).
+    pub fn advance_secs(&self, secs: i64) {
+        self.now.fetch_add(secs, Ordering::Relaxed);
+    }
+}
+
+#[allow(dead_code)]
+impl Clock for ManualClock {
+    fn now_secs(&self) -> i64 {
+        self.now.load(Ordering::Relaxed)
+    }
+}
 
 /// Сервер на `127.0.0.1:0` с временной базой SQLite.
 pub struct TestServer {
@@ -33,6 +63,12 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start() -> Self {
+        Self::start_with(SessionSettings::default()).await
+    }
+
+    /// Сервер с настраиваемыми сроками сессий и часами: тесты
+    /// истечения и отзыва.
+    pub async fn start_with(settings: SessionSettings) -> Self {
         let db_path = std::env::temp_dir().join(format!(
             "rast_rupor_test_{}_{}.db",
             std::process::id(),
@@ -40,19 +76,32 @@ impl TestServer {
         ));
         // Файл от предыдущего запуска ломал бы предпосылки тестов.
         let _ = std::fs::remove_file(&db_path);
+        Self::start_at(db_path, settings).await
+    }
 
+    /// Сервер поверх уже существующего файла БД: проверка миграций
+    /// на базе старого формата. Файл удаляется при завершении теста.
+    pub async fn start_at(db_path: PathBuf, settings: SessionSettings) -> Self {
         // Та же точка сборки, что и у бинарника сервера:
         // подключение к БД, миграции и wiring слоёв.
-        let container = ServerContainer::connect(&db_path)
+        let db = server::infrastructure::db::Db::connect(&db_path)
             .await
             .expect("db connect");
+        let container = ServerContainer::from_db_with(db, settings);
         let pool = container.db.pool().clone();
         let app = server::router(Arc::new(container));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr: SocketAddr = listener.local_addr().expect("local addr");
         let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
+            // ConnectInfo с адресом соединения: требуется обработчику
+            // (антибрутфорс по IP), как и в боевом `server::serve`.
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("serve");
         });
 
         TestServer {
@@ -127,6 +176,13 @@ impl WsClient {
     pub async fn send(&mut self, msg: &ClientMessage) {
         let json = serde_json::to_string(msg).expect("serialize");
         self.ws.send(Message::text(json)).await.expect("ws send");
+    }
+
+    /// Отправить сырой текст в обход протокола (проверка лимита
+    /// размера кадра): ошибка отправки не паникует — сервер мог
+    /// закрыть соединение на предыдущем кадре.
+    pub async fn send_raw_text(&mut self, text: String) {
+        let _ = self.ws.send(Message::text(text)).await;
     }
 
     pub async fn send_binary(&mut self, frame: Vec<u8>) {

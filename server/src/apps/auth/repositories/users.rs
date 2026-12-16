@@ -103,4 +103,23 @@ impl UserRepository {
             password_hash: password_hash.to_string(),
         })
     }
+
+    /// Обновить хэш пароля (смена пароля). Возвращает число изменённых
+    /// строк: 0 означает, что пользователь исчез между проверкой и записью.
+    pub async fn update_password_hash<'e, E>(
+        &self,
+        executor: E,
+        user_id: u64,
+        password_hash: &str,
+    ) -> Result<u64, DbError>
+    where
+        E: Executor<'e, Database = Sqlite>,
+    {
+        let result = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(user_id as i64)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
+    }
 }

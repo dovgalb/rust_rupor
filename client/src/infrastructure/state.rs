@@ -67,11 +67,16 @@ pub struct AppState {
     /// Соединение установлено и аутентифицировано.
     pub connected: bool,
     pub identity: Option<Identity>,
-    /// Адрес последней сессии (для переподключения).
+    /// Адрес сервера, выдавшего текущую сессию (для переподключения).
+    /// Обновляется только при `ready`: смена адреса не переносит
+    /// токен прежнего сервера на новый.
     pub server: String,
     /// Токен текущей сессии (для переподключения после обрыва).
     /// Внутреннее поле: в снимок не попадает.
     pub token: Option<String>,
+    /// Идёт попытка подключения/аутентификации: экран входа блокирует
+    /// повторную отправку формы (защита от повторного нажатия).
+    pub connecting: bool,
     pub room: Option<ActiveRoom>,
     pub muted: bool,
     /// Статусная строка для пользователя.
@@ -110,6 +115,8 @@ pub struct ClientSnapshot {
     /// Можно ли показать «Переподключиться»: есть личность и токен,
     /// соединения нет.
     pub can_reconnect: bool,
+    /// Идёт попытка подключения (форма входа заблокирована).
+    pub connecting: bool,
     pub identity: Option<Identity>,
     pub room: Option<ActiveRoom>,
     pub muted: bool,
@@ -170,6 +177,7 @@ impl StateStore {
             screen: st.screen(),
             connected: st.connected,
             can_reconnect: st.identity.is_some() && !st.connected && st.token.is_some(),
+            connecting: st.connecting,
             identity: st.identity.clone(),
             room: st.room.clone(),
             muted: st.muted,

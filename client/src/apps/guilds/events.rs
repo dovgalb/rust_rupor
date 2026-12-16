@@ -146,4 +146,7 @@ fn clear_selection(st: &mut crate::infrastructure::state::AppState) {
     st.guild_members.clear();
     st.guild_invites.clear();
     st.last_invite_code = None;
+    // Комнаты и открытая комната привязаны к выбранному серверу.
+    st.channels.clear();
+    st.selected_channel = None;
 }

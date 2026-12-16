@@ -9,7 +9,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use protocol::{GuildInfo, GuildMember, InviteInfo, RoomInfo, RoomMember};
+use protocol::{
+    ChannelInfo, ChannelType, GuildInfo, GuildMember, InviteInfo, RoomInfo, RoomMember,
+};
 use serde::Serialize;
 
 use super::clock::Clock;
@@ -53,8 +55,9 @@ pub enum UiCommand {
     JoinGuild {
         code: String,
     },
-    /// Выбрать сервер в списке: `Some` — показать его участников
-    /// (и приглашения, если пользователь владелец), `None` — снять выбор.
+    /// Выбрать сервер в списке: `Some` — показать его каналы,
+    /// участников и (для владельца) приглашения, `None` — снять выбор.
+    /// Голосовое подключение не затрагивает: навигация не завершает звонок.
     SelectGuild {
         guild_id: Option<u64>,
     },
@@ -75,6 +78,26 @@ pub enum UiCommand {
     RevokeInvite {
         invite_id: u64,
     },
+    /// Открыть текстовую комнату выбранного сервера: `Some` —
+    /// показать её содержимое в центре, `None` — пустое состояние.
+    SelectChannel {
+        channel_id: Option<u64>,
+    },
+    /// Создать комнату сервера (только владелец).
+    CreateChannel {
+        guild_id: u64,
+        name: String,
+        channel_type: ChannelType,
+    },
+    /// Переименовать комнату (только владелец).
+    RenameChannel {
+        channel_id: u64,
+        name: String,
+    },
+    /// Удалить комнату (только владелец; UI подтверждает удаление).
+    DeleteChannel {
+        channel_id: u64,
+    },
     Logout,
 }
 
@@ -85,7 +108,9 @@ pub struct Identity {
     pub username: String,
 }
 
-/// Текущая комната: данные протокола и участники.
+/// Активное голосовое подключение (старая комната, этап 08): данные
+/// протокола и участники. Отдельно от выбранного сервера и открытой
+/// текстовой комнаты: навигация по серверу звонок не завершает.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActiveRoom {
     pub info: RoomInfo,
@@ -109,12 +134,13 @@ pub struct AppState {
     /// Идёт попытка подключения/аутентификации: экран входа блокирует
     /// повторную отправку формы (защита от повторного нажатия).
     pub connecting: bool,
+    /// Активное голосовое подключение (старая комната до этапа 08).
     pub room: Option<ActiveRoom>,
     pub muted: bool,
     /// Список своих серверов-сообществ (членства текущего пользователя).
     pub guilds: Vec<GuildInfo>,
-    /// Выбранный сервер в списке: его участники и (для владельца)
-    /// приглашения показываются в панели сообщества.
+    /// Выбранный сервер в списке: его каналы, участники и (для
+    /// владельца) приглашения показываются на основном экране.
     pub selected_guild: Option<u64>,
     /// Участники выбранного сервера.
     pub guild_members: Vec<GuildMember>,
@@ -123,6 +149,12 @@ pub struct AppState {
     /// Код приглашения, показанный один раз при создании: хранится
     /// до следующего создания/сброса, в БД не попадает (там хэш).
     pub last_invite_code: Option<String>,
+    /// Комнаты выбранного сервера (этап 05): порядок «позиция, id».
+    pub channels: Vec<ChannelInfo>,
+    /// Открытая текстовая комната выбранного сервера: её содержимое
+    /// показывается в центре экрана. Голосовые комнаты звонком не
+    /// открывают до этапа 08.
+    pub selected_channel: Option<u64>,
     /// Статусная строка для пользователя.
     pub status: String,
     /// Последняя ошибка сервера (человекочитаемо).
@@ -133,12 +165,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Экран, который должен показать UI.
+    /// Экран, который должен показать UI. Основной экран сообщества
+    /// показывается после входа; старый экран комнаты заменён им
+    /// (голосовое подключение — часть основного экрана).
     pub fn screen(&self) -> Screen {
-        match (&self.identity, &self.room) {
-            (None, _) => Screen::Auth,
-            (Some(_), None) => Screen::Lobby,
-            (Some(_), Some(_)) => Screen::Room,
+        if self.identity.is_none() {
+            Screen::Auth
+        } else {
+            Screen::Main
         }
     }
 }
@@ -146,8 +180,7 @@ impl AppState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Screen {
     Auth,
-    Lobby,
-    Room,
+    Main,
 }
 
 /// Снимок состояния для отрисовки кадра: без пароля и токена.
@@ -162,11 +195,12 @@ pub struct ClientSnapshot {
     /// Идёт попытка подключения (форма входа заблокирована).
     pub connecting: bool,
     pub identity: Option<Identity>,
+    /// Активное голосовое подключение (старая комната до этапа 08).
     pub room: Option<ActiveRoom>,
     pub muted: bool,
     /// Список своих серверов-сообществ.
     pub guilds: Vec<GuildInfo>,
-    /// Выбранный сервер (панель сообщества в лобби).
+    /// Выбранный сервер (основной экран сообщества).
     pub selected_guild: Option<u64>,
     /// Участники выбранного сервера.
     pub guild_members: Vec<GuildMember>,
@@ -175,8 +209,12 @@ pub struct ClientSnapshot {
     /// Код приглашения, показанный один раз при создании.
     pub last_invite_code: Option<String>,
     /// Текущий пользователь — владелец выбранного сервера (панель
-    /// владельца: переименование, приглашения).
+    /// владельца: переименование, приглашения, управление комнатами).
     pub selected_guild_is_owner: bool,
+    /// Комнаты выбранного сервера (порядок «позиция, id»).
+    pub channels: Vec<ChannelInfo>,
+    /// Открытая текстовая комната выбранного сервера.
+    pub selected_channel: Option<u64>,
     pub status: String,
     pub error: Option<String>,
     /// Участников, которые говорят прямо сейчас (окно подсветки).
@@ -253,6 +291,8 @@ impl StateStore {
             guild_invites: st.guild_invites.clone(),
             last_invite_code: st.last_invite_code.clone(),
             selected_guild_is_owner,
+            channels: st.channels.clone(),
+            selected_channel: st.selected_channel,
             status: st.status.clone(),
             error: st.error.clone(),
             speaking: st
@@ -334,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_follows_identity_and_room() {
+    fn screen_follows_identity_only() {
         let (store, _) = store(Arc::new(FakeClock::new(0)));
         assert_eq!(store.snapshot().screen, Screen::Auth);
         store.update(|st| {
@@ -343,7 +383,10 @@ mod tests {
                 username: "anya".into(),
             });
         });
-        assert_eq!(store.snapshot().screen, Screen::Lobby);
+        // Основной экран сообщества — сразу после входа.
+        assert_eq!(store.snapshot().screen, Screen::Main);
+        // Голосовое подключение (старая комната) экран не меняет:
+        // навигация и звонок сосуществуют на основном экране.
         store.update(|st| {
             st.room = Some(ActiveRoom {
                 info: RoomInfo {
@@ -353,7 +396,7 @@ mod tests {
                 members: vec![],
             });
         });
-        assert_eq!(store.snapshot().screen, Screen::Room);
+        assert_eq!(store.snapshot().screen, Screen::Main);
     }
 
     #[test]

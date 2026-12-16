@@ -27,11 +27,14 @@ pub async fn join_guild(session: &mut NetSession, code: String) {
         .await;
 }
 
-/// Выбрать сервер: показать его участников, владельцу — приглашения.
+/// Выбрать сервер: показать его каналы, участников, владельцу —
+/// приглашения.
 ///
-/// Выбор обновляет состояние и запрашивает данные выбранного сервера.
-/// Ownership определяется по списку своих серверов и личности: только
-/// владелец получает запрос списка приглашений. `None` — снять выбор.
+/// Выбор обновляет состояние и запрашивает данные выбранного сервера
+/// (комнаты и участники; приглашения — только владельцу). Голосовое
+/// подключение не затрагивается: навигация не завершает звонок.
+/// Ownership определяется по списку своих серверов и личности.
+/// `None` — снять выбор.
 pub async fn select_guild(session: &mut NetSession, deps: &SessionDeps, guild_id: Option<u64>) {
     // Владелец выбранного сервера: owner_id совпадает с личностью.
     let is_owner = deps.state.read(|st| {
@@ -47,6 +50,9 @@ pub async fn select_guild(session: &mut NetSession, deps: &SessionDeps, guild_id
         st.guild_members.clear();
         st.guild_invites.clear();
         st.last_invite_code = None;
+        // Комнаты и открытая комната привязаны к выбранному серверу.
+        st.channels.clear();
+        st.selected_channel = None;
     });
 
     let Some(guild_id) = guild_id else {
@@ -56,6 +62,7 @@ pub async fn select_guild(session: &mut NetSession, deps: &SessionDeps, guild_id
     let _ = session
         .send_message(&ClientMessage::ListGuildMembers { guild_id })
         .await;
+    crate::apps::channels::commands::list_channels(session, guild_id).await;
     if is_owner {
         let _ = session
             .send_message(&ClientMessage::ListInvites { guild_id })

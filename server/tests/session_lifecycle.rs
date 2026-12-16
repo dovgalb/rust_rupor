@@ -59,6 +59,7 @@ async fn two_simultaneous_registers_with_different_case() {
             ServerMessage::Ready { .. } => ready += 1,
             ServerMessage::Error {
                 code: ErrorCode::UsernameTaken,
+                ..
             } => taken += 1,
             other => panic!("неожиданное сообщение: {other:?}"),
         }
@@ -218,6 +219,7 @@ async fn second_login_kicks_first_socket_with_replaced_code() {
     match first.recv_server().await {
         ServerMessage::Error {
             code: ErrorCode::SessionReplaced,
+            ..
         } => {}
         other => panic!("ожидался session_replaced, получено: {other:?}"),
     }

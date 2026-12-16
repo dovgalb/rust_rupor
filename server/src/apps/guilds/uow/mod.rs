@@ -1,12 +1,15 @@
 //! Unit of Work сценариев сообществ.
 //!
-//! Создание сообщества и членство владельца — одна транзакция:
-//! при ошибке откатывается вся операция, сообщество не остаётся в БД
-//! без владельца. Вступление по приглашению (чтение кода + проверка
-//! членства + запись) тоже одна транзакция: решение принимается по
+//! Создание сообщества, членство владельца и стартовая пара комнат
+//! (`channels`) — одна транзакция: при ошибке откатывается вся
+//! операция, сообщество не остаётся в БД без владельца и комнат.
+//! Вступление по приглашению (чтение кода + проверка членства +
+//! запись) тоже одна транзакция: решение принимается по
 //! согласованному снимку данных. События рассылаются после commit —
 //! это задача хендлера.
 
+use crate::apps::channels::models::DEFAULT_CHANNELS;
+use crate::apps::channels::repositories::ChannelRepository;
 use crate::apps::guilds::code::invite_code_hash;
 use crate::apps::guilds::models::{GuildError, GuildRecord, JoinOutcome};
 use crate::apps::guilds::repositories::{GuildRepository, InviteRepository, MembershipRepository};
@@ -18,6 +21,7 @@ pub struct GuildUnitOfWork {
     guilds: GuildRepository,
     memberships: MembershipRepository,
     invites: InviteRepository,
+    channels: ChannelRepository,
 }
 
 impl GuildUnitOfWork {
@@ -26,17 +30,21 @@ impl GuildUnitOfWork {
         guilds: GuildRepository,
         memberships: MembershipRepository,
         invites: InviteRepository,
+        channels: ChannelRepository,
     ) -> Self {
         Self {
             db,
             guilds,
             memberships,
             invites,
+            channels,
         }
     }
 
-    /// Создать сообщество и членство владельца одной транзакцией.
-    /// Ошибка любой из двух записей откатывает обе.
+    /// Создать сообщество, членство владельца и стартовую пару комнат
+    /// («общий» и «Гостиную», [DEFAULT_CHANNELS]) одной транзакцией.
+    /// Ошибка любой из записей откатывает все: сообщество не остаётся
+    /// в БД без владельца и без комнат.
     ///
     /// `BEGIN IMMEDIATE`: lock записи берётся в начале транзакции,
     /// поэтому конкурентные записи выстраиваются в очередь (busy
@@ -65,6 +73,15 @@ impl GuildUnitOfWork {
             .insert(&mut *tx, guild.id, owner_id, now_secs)
             .await
             .map_err(GuildError::Storage)?;
+
+        // Стартовая пара комнат: позиции заданы явно (0 и 1), порядок
+        // детерминирован. Ошибка второй вставки откатывает сообщество.
+        for (channel_name, channel_type, position) in DEFAULT_CHANNELS {
+            self.channels
+                .insert_at(&mut *tx, guild.id, channel_name, channel_type, position)
+                .await
+                .map_err(GuildError::Storage)?;
+        }
 
         tx.commit()
             .await

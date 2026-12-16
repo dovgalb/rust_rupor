@@ -20,7 +20,15 @@ use serde::{Deserialize, Serialize};
 ///   отзыв, вступление по коду) и связанные коды ошибок. Сервер
 ///   отклоняет клиентов версий 1 и 2: новые команды без нового сервера
 ///   молча терялись бы, поэтому несовместимость проверяется явно.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// - 4 — этап 05 refactor-промпта: комнаты сообществ (`channels`:
+///   список, создание, переименование, удаление) и связанные коды
+///   ошибок. Сервер отклоняет клиентов версий 1–3.
+/// - 5 — этап 06 refactor-промпта: текстовый чат комнат сообществ
+///   (подписка, отписка, отправка с идентификатором запроса, история
+///   страницами) и привязка ошибок к запросу (`request_id` в `error`).
+///   Сервер отклоняет клиентов версий 1–4: новые команды без нового
+///   сервера молча терялись бы, поэтому несовместимость проверяется явно.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Минимальная длина username.
 pub const USERNAME_MIN_LEN: usize = 3;
@@ -36,6 +44,16 @@ pub const PASSWORD_MAX_LEN: usize = 128;
 pub const ROOM_NAME_MAX_LEN: usize = 64;
 /// Максимальная длина названия сервера-сообщества.
 pub const GUILD_NAME_MAX_LEN: usize = 64;
+/// Максимальная длина имени комнаты сообществ (`channels`).
+pub const CHANNEL_NAME_MAX_LEN: usize = 64;
+/// Максимальная длина текста сообщения чата (в символах).
+/// Хранится обычный текст с переносами строк.
+pub const MESSAGE_MAX_LEN: usize = 2000;
+/// Максимальная длина идентификатора запроса клиента
+/// (идемпотентная повторная отправка сообщения).
+pub const REQUEST_ID_MAX_LEN: usize = 64;
+/// Максимальный размер страницы истории чата (запросов на страницу).
+pub const HISTORY_PAGE_MAX: u32 = 100;
 
 /// Сообщение клиента. Текстовый кадр WebSocket, JSON с полем `type`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +115,52 @@ pub enum ClientMessage {
     /// Отозвать приглашение (только владелец). Уже вступившие
     /// участники остаются в сообществе.
     RevokeInvite { invite_id: u64 },
+    /// Список комнат сервера-сообщества (только участник сообщества).
+    ListChannels { guild_id: u64 },
+    /// Создать комнату сервера (только владелец). Тип неизменен
+    /// после создания.
+    CreateChannel {
+        guild_id: u64,
+        name: String,
+        channel_type: ChannelType,
+    },
+    /// Переименовать комнату (только владелец). Тип не меняется.
+    RenameChannel { channel_id: u64, name: String },
+    /// Удалить комнату (только владелец). История сообщения удаляется
+    /// вместе с комнатой (CASCADE): после удаления чат комнаты
+    /// не восстанавливается.
+    DeleteChannel { channel_id: u64 },
+    /// Подписаться на новые сообщения текстовой комнаты. Ответ —
+    /// `channel_subscribed` с максимальным ID сообщения на момент
+    /// подписки; история читается после этого ответа, поэтому между
+    /// подпиской и чтением истории разрыва нет.
+    SubscribeChannel { channel_id: u64 },
+    /// Отписаться от комнаты (клиент переключается на другую или
+    /// закрывает чат). Идемпотентно: повторная отписка и отписка
+    /// от комнаты, на которую не подписан, молча игнорируются.
+    UnsubscribeChannel { channel_id: u64 },
+    /// Отправить сообщение в текстовую комнату. `request_id` —
+    /// идентификатор запроса клиента для идемпотентной повторной
+    /// отправки: повтор с тем же ключом и тем же текстом возвращает
+    /// прежнее сообщение без новой записи и рассылки; повтор с другим
+    /// текстом отклоняется. Автор и время задаёт сервер.
+    SendChatMessage {
+        channel_id: u64,
+        request_id: String,
+        text: String,
+    },
+    /// Загрузить историю комнаты страницами по курсору стабильных ID.
+    /// `before_id` — страница сообщений старше курсора (прокрутка
+    /// вверх), `after_id` — страница сообщений новее курсора
+    /// (догрузка пропусков после обрыва); курсоры взаимоисключающи.
+    /// Без курсора — последние `limit` сообщений. В ответе сообщения
+    /// идут в хронологическом порядке (по возрастанию ID).
+    LoadChannelHistory {
+        channel_id: u64,
+        before_id: Option<u64>,
+        after_id: Option<u64>,
+        limit: u32,
+    },
 }
 
 /// Сообщение сервера.
@@ -111,7 +175,15 @@ pub enum ServerMessage {
         username: String,
     },
     /// Машинная ошибка. Клиент не парсит текст, только код.
-    Error { code: ErrorCode },
+    /// `request_id` — идентификатор запроса, к которому привязана
+    /// ошибка (сейчас — отправка сообщения чата): клиент связывает
+    /// ошибку с конкретным состоянием отправки. `None` — ошибка не
+    /// привязана к запросу чата.
+    Error {
+        code: ErrorCode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
     /// Полное состояние комнаты: отправляется после create/join.
     RoomState {
         room: RoomInfo,
@@ -164,6 +236,70 @@ pub enum ServerMessage {
     },
     /// Приглашение отозвано: ответ владельцу.
     InviteRevoked { invite_id: u64 },
+    /// Список комнат сервера: ответ на `list_channels`
+    /// (запрашивается при выборе сервера).
+    ChannelList {
+        guild_id: u64,
+        channels: Vec<ChannelInfo>,
+    },
+    /// Комната создана владельцем: ответ создателю и рассылка
+    /// остальным участникам сообщества.
+    ChannelCreated { channel: ChannelInfo },
+    /// Комната переименована владельцем: рассылка всем участникам
+    /// сообщества (включая владельца: его список обновляется событием).
+    ChannelRenamed {
+        guild_id: u64,
+        channel_id: u64,
+        name: String,
+    },
+    /// Комната удалена владельцем: рассылка всем участникам
+    /// сообщества. История комнаты удалена вместе с ней (CASCADE).
+    /// Клиент обновляет выбор, если удалённая комната была открыта.
+    ChannelDeleted { guild_id: u64, channel_id: u64 },
+    /// Подписка на комнату оформлена: `latest_message_id` —
+    /// максимальный ID сообщения комнаты на момент подписки
+    /// (0, если сообщений нет). История читается после этого
+    /// ответа: сообщения, сохранённые после регистрации подписки,
+    /// приходят рассылкой, разрыва между подпиской и чтением нет.
+    ChannelSubscribed {
+        channel_id: u64,
+        latest_message_id: u64,
+    },
+    /// Страница истории комнаты: сообщения в хронологическом
+    /// порядке (по возрастанию ID). Пустой список — страница пуста.
+    ChannelHistory {
+        channel_id: u64,
+        messages: Vec<ChatMessage>,
+    },
+    /// Подтверждение отправки: каноническое сообщение с ID и автором.
+    /// Ответ на `send_chat_message`; повтор запроса с тем же
+    /// `request_id` возвращает то же сообщение. Автор получает
+    /// подтверждение раньше рассылки `chat_message_posted`.
+    ChatMessageSent {
+        request_id: String,
+        message: ChatMessage,
+    },
+    /// Новое сообщение в комнате: рассылка подписчикам после
+    /// сохранения в БД (в том числе автору — подтверждение уходит
+    /// раньше). Пропущенное событие восстанавливается загрузкой
+    /// истории по курсору ID.
+    ChatMessagePosted { message: ChatMessage },
+}
+
+/// Каноническое сообщение текстового чата: возвращается в
+/// подтверждении отправки, рассылке и истории. ID стабилен и
+/// используется курсорами страниц истории.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    /// Имя автора так, как его ввёл пользователь.
+    pub author_name: String,
+    /// Обычный текст с переносами строк.
+    pub text: String,
+    /// Серверное время создания (unix-секунды).
+    pub sent_at: i64,
 }
 
 /// Сервер-сообщество (`guild`). `owner_id` — однозначный источник
@@ -191,6 +327,38 @@ pub struct InviteInfo {
     pub id: u64,
     pub guild_id: u64,
     pub expires_at: i64,
+}
+
+/// Тип комнаты сообществ (`channels`). Тип неизменен после создания:
+/// `text` — будущий чат (этап 06), `voice` — будущий голос (этап 08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelType {
+    Text,
+    Voice,
+}
+
+impl ChannelType {
+    /// Строковое представление для хранения в БД (совпадает с
+    /// `CHECK`-ограничением миграции `channels`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChannelType::Text => "text",
+            ChannelType::Voice => "voice",
+        }
+    }
+}
+
+/// Комната сервера-сообщества (`channels`). `guild_id` однозначно
+/// связывает комнату с сообществом; `position` — порядок отображения
+/// внутри сервера.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub id: u64,
+    pub guild_id: u64,
+    pub name: String,
+    pub channel_type: ChannelType,
+    pub position: i64,
 }
 
 /// Информация о комнате.
@@ -221,8 +389,10 @@ pub enum ErrorCode {
     /// Соединение вытеснено: тот же пользователь вошёл новой сессией.
     /// Токен при этом не отозван, но сокет закрывается.
     SessionReplaced,
-    /// Превышен частотный лимит попыток (антибрутфорс): сервер
-    /// закрывает соединение до следующего окна лимита.
+    /// Превышен частотный лимит: для попыток аутентификации сервер
+    /// закрывает соединение до следующего окна лимита (антибрутфорс),
+    /// для отправки сообщений чата — отклоняет сообщение, соединение
+    /// остаётся живым.
     TooManyRequests,
     /// Неверный пароль или пользователь не найден (без раскрытия деталей).
     BadPassword,
@@ -251,6 +421,32 @@ pub enum ErrorCode {
     InviteExpired,
     /// Название сервера не проходит проверку.
     InvalidGuildName,
+    /// Название комнаты сообществ не проходит проверку.
+    InvalidChannelName,
+    /// Комната с таким именем уже есть на сервере (регистр значим).
+    ChannelNameTaken,
+    /// Комната не найдена или пользователь в её сообществе не состоит
+    /// (единый код: наличие чужой комнаты не раскрывается).
+    ChannelNotFound,
+    /// Комната существует и доступна, но не является текстовой:
+    /// чат-операции возможны только в комнатах типа `text`.
+    NotTextChannel,
+    /// Пустой текст сообщения (пустая строка или только пробелы).
+    EmptyMessage,
+    /// Текст сообщения длиннее `MESSAGE_MAX_LEN` символов.
+    MessageTooLong,
+    /// Текст сообщения содержит недопустимые управляющие символы
+    /// (кроме перевода строки и табуляции).
+    InvalidMessageText,
+    /// Идентификатор запроса не проходит проверку: пустой, слишком
+    /// длинный или содержит управляющие символы.
+    InvalidRequestId,
+    /// Идентификатор запроса повторно использован с другим текстом:
+    /// ключ идемпотентности принадлежит прежщему сообщению.
+    RequestIdConflict,
+    /// Запрос истории некорректен: оба курсора заданы одновременно
+    /// или размер страницы вне диапазона `1..=HISTORY_PAGE_MAX`.
+    InvalidHistoryQuery,
     /// Пароль короче `PASSWORD_MIN_LEN`.
     InvalidPassword,
     /// Версия протокола клиента не поддерживается.
@@ -316,6 +512,57 @@ pub fn validate_guild_name(name: &str) -> Result<(), ErrorCode> {
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err(ErrorCode::InvalidGuildName);
+    }
+    Ok(())
+}
+
+/// Проверка имени комнаты сообществ: непустое после trim,
+/// до `CHANNEL_NAME_MAX_LEN` символов, без управляющих символов.
+/// Пробелы по краям отбрасываются, внутренние пробелы и Unicode
+/// разрешены. Дубликаты имён в пределах одного сервера запрещены
+/// (сравнение чувствительно к регистру — см. миграцию `channels`);
+/// проверка уникальности выполняется сервером в БД.
+pub fn validate_channel_name(name: &str) -> Result<(), ErrorCode> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > CHANNEL_NAME_MAX_LEN {
+        return Err(ErrorCode::InvalidChannelName);
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ErrorCode::InvalidChannelName);
+    }
+    Ok(())
+}
+
+/// Проверка текста сообщения чата: непустой после trim (значимых
+/// пробелов по краям нет), до `MESSAGE_MAX_LEN` символов. Переносы
+/// строк и табуляция сохранены в тексте; прочие управляющие символы
+/// запрещены. Проверка выполняется для уже нормализованного (trim)
+/// текста — нормализацию выполняет сервер.
+pub fn validate_message_text(text: &str) -> Result<(), ErrorCode> {
+    if text.trim().is_empty() {
+        return Err(ErrorCode::EmptyMessage);
+    }
+    if text.chars().count() > MESSAGE_MAX_LEN {
+        return Err(ErrorCode::MessageTooLong);
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(ErrorCode::InvalidMessageText);
+    }
+    Ok(())
+}
+
+/// Проверка идентификатора запроса: непустой, до `REQUEST_ID_MAX_LEN`
+/// символов, без управляющих символов. Идентификатор не нормализуется:
+/// ключ идемпотентности сравнивается точно.
+pub fn validate_request_id(request_id: &str) -> Result<(), ErrorCode> {
+    if request_id.is_empty() || request_id.chars().count() > REQUEST_ID_MAX_LEN {
+        return Err(ErrorCode::InvalidRequestId);
+    }
+    if request_id.chars().any(|c| c.is_control()) {
+        return Err(ErrorCode::InvalidRequestId);
     }
     Ok(())
 }
@@ -439,6 +686,41 @@ mod tests {
         roundtrip_client(&ClientMessage::CreateInvite { guild_id: 7 });
         roundtrip_client(&ClientMessage::ListInvites { guild_id: 7 });
         roundtrip_client(&ClientMessage::RevokeInvite { invite_id: 3 });
+        roundtrip_client(&ClientMessage::ListChannels { guild_id: 7 });
+        roundtrip_client(&ClientMessage::CreateChannel {
+            guild_id: 7,
+            name: "общий".into(),
+            channel_type: ChannelType::Text,
+        });
+        roundtrip_client(&ClientMessage::CreateChannel {
+            guild_id: 7,
+            name: "Гостиная".into(),
+            channel_type: ChannelType::Voice,
+        });
+        roundtrip_client(&ClientMessage::RenameChannel {
+            channel_id: 5,
+            name: "новый канал".into(),
+        });
+        roundtrip_client(&ClientMessage::DeleteChannel { channel_id: 5 });
+        roundtrip_client(&ClientMessage::SubscribeChannel { channel_id: 5 });
+        roundtrip_client(&ClientMessage::UnsubscribeChannel { channel_id: 5 });
+        roundtrip_client(&ClientMessage::SendChatMessage {
+            channel_id: 5,
+            request_id: "req-1".into(),
+            text: "привет\nмир".into(),
+        });
+        roundtrip_client(&ClientMessage::LoadChannelHistory {
+            channel_id: 5,
+            before_id: Some(10),
+            after_id: None,
+            limit: 50,
+        });
+        roundtrip_client(&ClientMessage::LoadChannelHistory {
+            channel_id: 5,
+            before_id: None,
+            after_id: Some(10),
+            limit: 50,
+        });
     }
 
     #[test]
@@ -455,6 +737,11 @@ mod tests {
         });
         roundtrip_server(&ServerMessage::Error {
             code: ErrorCode::RoomFull,
+            request_id: None,
+        });
+        roundtrip_server(&ServerMessage::Error {
+            code: ErrorCode::MessageTooLong,
+            request_id: Some("req-1".into()),
         });
         roundtrip_server(&ServerMessage::RoomState {
             room: RoomInfo {
@@ -541,6 +828,80 @@ mod tests {
             }],
         });
         roundtrip_server(&ServerMessage::InviteRevoked { invite_id: 3 });
+        roundtrip_server(&ServerMessage::ChannelList {
+            guild_id: 1,
+            channels: vec![
+                ChannelInfo {
+                    id: 1,
+                    guild_id: 1,
+                    name: "общий".into(),
+                    channel_type: ChannelType::Text,
+                    position: 0,
+                },
+                ChannelInfo {
+                    id: 2,
+                    guild_id: 1,
+                    name: "Гостиная".into(),
+                    channel_type: ChannelType::Voice,
+                    position: 1,
+                },
+            ],
+        });
+        roundtrip_server(&ServerMessage::ChannelCreated {
+            channel: ChannelInfo {
+                id: 3,
+                guild_id: 1,
+                name: "новый канал".into(),
+                channel_type: ChannelType::Text,
+                position: 2,
+            },
+        });
+        roundtrip_server(&ServerMessage::ChannelRenamed {
+            guild_id: 1,
+            channel_id: 3,
+            name: "переименованный".into(),
+        });
+        roundtrip_server(&ServerMessage::ChannelDeleted {
+            guild_id: 1,
+            channel_id: 3,
+        });
+        roundtrip_server(&ServerMessage::ChannelSubscribed {
+            channel_id: 3,
+            latest_message_id: 42,
+        });
+        roundtrip_server(&ServerMessage::ChannelHistory {
+            channel_id: 3,
+            messages: vec![chat_message(7, 3, 2, "anna", "привет\nмир", 1_700_000_000)],
+        });
+        roundtrip_server(&ServerMessage::ChannelHistory {
+            channel_id: 3,
+            messages: vec![],
+        });
+        roundtrip_server(&ServerMessage::ChatMessageSent {
+            request_id: "req-1".into(),
+            message: chat_message(7, 3, 2, "anna", "текст", 1_700_000_000),
+        });
+        roundtrip_server(&ServerMessage::ChatMessagePosted {
+            message: chat_message(7, 3, 2, "anna", "текст", 1_700_000_000),
+        });
+    }
+
+    fn chat_message(
+        id: u64,
+        channel_id: u64,
+        author_id: u64,
+        author_name: &str,
+        text: &str,
+        sent_at: i64,
+    ) -> ChatMessage {
+        ChatMessage {
+            id,
+            channel_id,
+            author_id,
+            author_name: author_name.into(),
+            text: text.into(),
+            sent_at,
+        }
     }
 
     #[test]
@@ -596,9 +957,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_v3_and_change_password_is_snake_case() {
+    fn protocol_version_is_v5_and_change_password_is_snake_case() {
         assert_eq!(
-            PROTOCOL_VERSION, 3,
+            PROTOCOL_VERSION, 5,
             "несовместимое изменение — версия поднята"
         );
         let json = serde_json::to_string(&ClientMessage::ChangePassword {
@@ -670,7 +1031,264 @@ mod tests {
     }
 
     #[test]
+    fn channel_messages_are_snake_case() {
+        let json =
+            serde_json::to_string(&ClientMessage::ListChannels { guild_id: 1 }).expect("serialize");
+        assert!(json.contains("\"type\":\"list_channels\""), "{json}");
+        let json = serde_json::to_string(&ClientMessage::CreateChannel {
+            guild_id: 1,
+            name: "общий".into(),
+            channel_type: ChannelType::Text,
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"create_channel\""), "{json}");
+        assert!(json.contains("\"channel_type\":\"text\""), "{json}");
+        let json = serde_json::to_string(&ClientMessage::RenameChannel {
+            channel_id: 2,
+            name: "x".into(),
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"rename_channel\""), "{json}");
+        let json = serde_json::to_string(&ClientMessage::DeleteChannel { channel_id: 2 })
+            .expect("serialize");
+        assert!(json.contains("\"type\":\"delete_channel\""), "{json}");
+
+        let json = serde_json::to_string(&ServerMessage::ChannelDeleted {
+            guild_id: 1,
+            channel_id: 2,
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"channel_deleted\""), "{json}");
+    }
+
+    #[test]
+    fn channel_error_codes_are_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InvalidChannelName).expect("serialize"),
+            "\"invalid_channel_name\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::ChannelNameTaken).expect("serialize"),
+            "\"channel_name_taken\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::ChannelNotFound).expect("serialize"),
+            "\"channel_not_found\""
+        );
+    }
+
+    #[test]
+    fn channel_type_serde_matches_storage() {
+        // Строковое представление типа совпадает с CHECK-ограничением БД.
+        assert_eq!(ChannelType::Text.as_str(), "text");
+        assert_eq!(ChannelType::Voice.as_str(), "voice");
+        let json = serde_json::to_string(&ChannelType::Voice).expect("serialize");
+        assert_eq!(json, "\"voice\"");
+        let back: ChannelType = serde_json::from_str("\"text\"").expect("deserialize");
+        assert_eq!(back, ChannelType::Text);
+        // Неизвестный тип отклоняется: протокол не допускает молчаливых потерь.
+        assert!(serde_json::from_str::<ChannelType>("\"stage\"").is_err());
+    }
+
+    #[test]
+    fn validate_channel_name_boundaries() {
+        // Пробелы по краям отбрасываются, внутренние пробелы разрешены.
+        assert_eq!(validate_channel_name("общий"), Ok(()));
+        assert_eq!(validate_channel_name("  общий канал  "), Ok(()));
+        assert_eq!(validate_channel_name("общий канал"), Ok(()));
+        // Пустые и пробельные — отклоняются.
+        assert_eq!(
+            validate_channel_name(""),
+            Err(ErrorCode::InvalidChannelName)
+        );
+        assert_eq!(
+            validate_channel_name("   "),
+            Err(ErrorCode::InvalidChannelName)
+        );
+        // Unicode разрешён; лимит длины в символах.
+        assert_eq!(
+            validate_channel_name(&"я".repeat(CHANNEL_NAME_MAX_LEN)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_channel_name(&"я".repeat(CHANNEL_NAME_MAX_LEN + 1)),
+            Err(ErrorCode::InvalidChannelName)
+        );
+        // Управляющие символы запрещены.
+        assert_eq!(
+            validate_channel_name("kanal\nsecond"),
+            Err(ErrorCode::InvalidChannelName)
+        );
+    }
+
+    #[test]
     fn unknown_message_type_is_rejected() {
         assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"hack"}"#).is_err());
+    }
+
+    #[test]
+    fn chat_messages_are_snake_case() {
+        let json = serde_json::to_string(&ClientMessage::SubscribeChannel { channel_id: 5 })
+            .expect("serialize");
+        assert!(json.contains("\"type\":\"subscribe_channel\""), "{json}");
+        let json = serde_json::to_string(&ClientMessage::UnsubscribeChannel { channel_id: 5 })
+            .expect("serialize");
+        assert!(json.contains("\"type\":\"unsubscribe_channel\""), "{json}");
+        let json = serde_json::to_string(&ClientMessage::SendChatMessage {
+            channel_id: 5,
+            request_id: "r".into(),
+            text: "т".into(),
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"send_chat_message\""), "{json}");
+        let json = serde_json::to_string(&ClientMessage::LoadChannelHistory {
+            channel_id: 5,
+            before_id: None,
+            after_id: None,
+            limit: 10,
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"load_channel_history\""), "{json}");
+
+        let json = serde_json::to_string(&ServerMessage::ChannelSubscribed {
+            channel_id: 5,
+            latest_message_id: 0,
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"channel_subscribed\""), "{json}");
+        let json = serde_json::to_string(&ServerMessage::ChannelHistory {
+            channel_id: 5,
+            messages: vec![],
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"channel_history\""), "{json}");
+        let json = serde_json::to_string(&ServerMessage::ChatMessageSent {
+            request_id: "r".into(),
+            message: ChatMessage {
+                id: 1,
+                channel_id: 5,
+                author_id: 2,
+                author_name: "anna".into(),
+                text: "т".into(),
+                sent_at: 0,
+            },
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"chat_message_sent\""), "{json}");
+        let json = serde_json::to_string(&ServerMessage::ChatMessagePosted {
+            message: ChatMessage {
+                id: 1,
+                channel_id: 5,
+                author_id: 2,
+                author_name: "anna".into(),
+                text: "т".into(),
+                sent_at: 0,
+            },
+        })
+        .expect("serialize");
+        assert!(json.contains("\"type\":\"chat_message_posted\""), "{json}");
+    }
+
+    #[test]
+    fn error_without_request_id_keeps_compact_form() {
+        // Обратная совместимость формы: ошибка без привязки к запросу
+        // сериализуется без поля request_id.
+        let json = serde_json::to_string(&ServerMessage::Error {
+            code: ErrorCode::RoomFull,
+            request_id: None,
+        })
+        .expect("serialize");
+        assert_eq!(json, "{\"type\":\"error\",\"code\":\"room_full\"}");
+        // Форма с привязкой к запросу.
+        let json = serde_json::to_string(&ServerMessage::Error {
+            code: ErrorCode::MessageTooLong,
+            request_id: Some("r1".into()),
+        })
+        .expect("serialize");
+        assert!(json.contains("\"request_id\":\"r1\""), "{json}");
+        // Отсутствие поля разбирается как None.
+        let parsed: ServerMessage =
+            serde_json::from_str(r#"{"type":"error","code":"room_full"}"#).expect("deserialize");
+        assert_eq!(
+            parsed,
+            ServerMessage::Error {
+                code: ErrorCode::RoomFull,
+                request_id: None
+            }
+        );
+    }
+
+    #[test]
+    fn chat_error_codes_are_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::NotTextChannel).expect("serialize"),
+            "\"not_text_channel\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::EmptyMessage).expect("serialize"),
+            "\"empty_message\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::MessageTooLong).expect("serialize"),
+            "\"message_too_long\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InvalidMessageText).expect("serialize"),
+            "\"invalid_message_text\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InvalidRequestId).expect("serialize"),
+            "\"invalid_request_id\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::RequestIdConflict).expect("serialize"),
+            "\"request_id_conflict\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InvalidHistoryQuery).expect("serialize"),
+            "\"invalid_history_query\""
+        );
+    }
+
+    #[test]
+    fn validate_message_text_boundaries() {
+        // Пустой текст и только пробелы отклоняются.
+        assert_eq!(validate_message_text(""), Err(ErrorCode::EmptyMessage));
+        assert_eq!(validate_message_text("   "), Err(ErrorCode::EmptyMessage));
+        // Обычный текст и переносы строк разрешены.
+        assert_eq!(validate_message_text("привет"), Ok(()));
+        assert_eq!(validate_message_text("строка1\nстрока2"), Ok(()));
+        assert_eq!(validate_message_text("таб\there"), Ok(()));
+        // Граница длины: MESSAGE_MAX_LEN — допустимо, больше — нет.
+        assert_eq!(validate_message_text(&"я".repeat(MESSAGE_MAX_LEN)), Ok(()));
+        assert_eq!(
+            validate_message_text(&"я".repeat(MESSAGE_MAX_LEN + 1)),
+            Err(ErrorCode::MessageTooLong)
+        );
+        // Прочие управляющие символы запрещены.
+        assert_eq!(
+            validate_message_text("nul\0byte"),
+            Err(ErrorCode::InvalidMessageText)
+        );
+        // Перенос строки и табуляция — не помеха.
+        assert_eq!(validate_message_text("\nтекст\n"), Ok(()));
+    }
+
+    #[test]
+    fn validate_request_id_boundaries() {
+        assert_eq!(validate_request_id("r1"), Ok(()));
+        assert_eq!(validate_request_id(""), Err(ErrorCode::InvalidRequestId));
+        assert_eq!(validate_request_id(&"r".repeat(REQUEST_ID_MAX_LEN)), Ok(()));
+        assert_eq!(
+            validate_request_id(&"r".repeat(REQUEST_ID_MAX_LEN + 1)),
+            Err(ErrorCode::InvalidRequestId)
+        );
+        // Идентификатор не нормализуется: пробелы значимы, но
+        // управляющие символы запрещены.
+        assert_eq!(validate_request_id(" r "), Ok(()));
+        assert_eq!(
+            validate_request_id("r\n1"),
+            Err(ErrorCode::InvalidRequestId)
+        );
     }
 }

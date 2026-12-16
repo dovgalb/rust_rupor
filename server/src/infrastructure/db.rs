@@ -42,7 +42,13 @@ impl Db {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(BUSY_TIMEOUT);
+            .busy_timeout(BUSY_TIMEOUT)
+            // Ограничения FOREIGN KEY по умолчанию выключены в SQLite;
+            // включены явно: схема объявляет REFERENCES, и удаление
+            // комнаты обязано удалять её историю (ON DELETE CASCADE
+            // миграции 0005_chat.sql). PRAGMA действует на каждое
+            // новое соединение пула.
+            .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::apps::auth::views::AuthView;
-use crate::apps::channels::views::{LobbyView, RoomView};
+use crate::apps::channels::views::ServerScreen;
 use crate::di::ClientContainer;
 use crate::infrastructure::runtime::NetHandle;
 use crate::infrastructure::state::{ClientSnapshot, Screen, StateStore, UiCommand};
@@ -19,8 +19,7 @@ pub struct RuporApp {
     state: Arc<StateStore>,
     commands: NetHandle,
     auth: AuthView,
-    lobby: LobbyView,
-    room: RoomView,
+    server: ServerScreen,
 }
 
 impl RuporApp {
@@ -30,8 +29,7 @@ impl RuporApp {
             state: container.state,
             commands: container.commands,
             auth: AuthView::new(),
-            lobby: LobbyView::new(),
-            room: RoomView::new(),
+            server: ServerScreen::new(),
         }
     }
 
@@ -48,8 +46,7 @@ impl RuporApp {
     fn draw_screen(&mut self, ui: &mut egui::Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
         match snapshot.screen {
             Screen::Auth => self.auth.draw(ui, snapshot),
-            Screen::Lobby => self.lobby.draw(ui, snapshot),
-            Screen::Room => self.room.draw(ui, snapshot),
+            Screen::Main => self.server.draw(ui, snapshot),
         }
     }
 }
@@ -204,7 +201,7 @@ mod tests {
         // Экран авторизации (дефолтное состояние).
         assert!(render(&mut app, &ctx), "экран авторизации пуст");
 
-        // Лобби.
+        // Основной экран сообщества (серверов ещё нет).
         app.state.update(|st| {
             st.connected = true;
             st.identity = Some(crate::infrastructure::state::Identity {
@@ -212,9 +209,9 @@ mod tests {
                 username: "tester".into(),
             });
         });
-        assert!(render(&mut app, &ctx), "лобби пустое");
+        assert!(render(&mut app, &ctx), "основной экран пуст");
 
-        // Комната.
+        // Голосовое подключение (старая комната) поверх основного экрана.
         app.state.update(|st| {
             st.room = Some(crate::infrastructure::state::ActiveRoom {
                 info: RoomInfo {
@@ -228,7 +225,73 @@ mod tests {
                 }],
             });
         });
-        assert!(render(&mut app, &ctx), "комната пустая");
+        assert!(render(&mut app, &ctx), "голосовая карточка пуста");
+    }
+
+    #[test]
+    fn main_screen_renders_at_narrow_window() {
+        // Узкое окно: второстепенные панели свёрнуты, экран рисуется
+        // без паники и виден в кадре (приёмка этапа 05).
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+            st.guilds = vec![protocol::GuildInfo {
+                id: 1,
+                name: "Разработка".into(),
+                owner_id: 1,
+            }];
+            st.selected_guild = Some(1);
+            st.channels = vec![protocol::ChannelInfo {
+                id: 10,
+                guild_id: 1,
+                name: "общий".into(),
+                channel_type: protocol::ChannelType::Text,
+                position: 0,
+            }];
+        });
+
+        let narrow = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(480.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(narrow, |ui| app.draw(ui));
+        assert!(!output.shapes.is_empty(), "узкое окно: экран пуст");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn narrow_window_collapses_secondary_panels() {
+        // Чистое решение видимости панелей: в узком окне каналы и
+        // участники закрыты до явного открытия, в широком — серверы
+        // и каналы видны, участники по состоянию members_open.
+        let screen = ServerScreen::new();
+        assert_eq!(
+            screen.panel_visibility(false),
+            (true, true),
+            "широкое окно: каналы видны, участники по умолчанию раскрыты"
+        );
+        assert_eq!(
+            screen.panel_visibility(true),
+            (false, false),
+            "узкое окно: второстепенные панели свёрнуты"
+        );
+
+        let mut screen = ServerScreen::new();
+        screen.narrow_channels_open = true;
+        screen.narrow_members_open = true;
+        assert_eq!(screen.panel_visibility(true), (true, true));
+        // В широком окне состояние узких переключателей не влияет.
+        let mut screen = ServerScreen::new();
+        screen.members_open = false;
+        assert_eq!(screen.panel_visibility(false), (true, false));
     }
 
     #[test]
@@ -399,8 +462,7 @@ mod tests {
             state: container.state,
             commands: handle,
             auth: AuthView::new(),
-            lobby: LobbyView::new(),
-            room: RoomView::new(),
+            server: ServerScreen::new(),
         }
     }
 
@@ -443,8 +505,8 @@ mod tests {
         assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::LeaveRoom)));
     }
 
-    /// Состояние лобби с сообществом: пользователь подключён.
-    fn lobby_with_guild(app: &mut RuporApp) {
+    /// Состояние основного экрана с сообществом: пользователь подключён.
+    fn main_with_guild(app: &mut RuporApp) {
         app.state.update(|st| {
             st.connected = true;
             st.identity = Some(crate::infrastructure::state::Identity {
@@ -460,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn lobby_renders_guild_panel_with_empty_state() {
+    fn main_screen_renders_empty_state() {
         // Пустое состояние: серверов нет, формы созданы.
         let ctx = egui::Context::default();
         let mut app = test_app();
@@ -471,16 +533,16 @@ mod tests {
                 username: "tester".into(),
             });
         });
-        assert!(render(&mut app, &ctx), "лобби с панелью серверов пустое");
+        assert!(render(&mut app, &ctx), "основной экран без серверов пуст");
     }
 
     #[test]
-    fn lobby_renders_owner_guild_panel() {
+    fn main_screen_renders_owner_panel() {
         // Владелец с выбранным сервером: участники, приглашения и
         // одноразовый код рису без паники.
         let ctx = egui::Context::default();
         let mut app = test_app();
-        lobby_with_guild(&mut app);
+        main_with_guild(&mut app);
         app.state.update(|st| {
             st.selected_guild = Some(1);
             st.guild_members = vec![protocol::GuildMember {
@@ -499,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn lobby_member_leave_guild_click_sends_leave() {
+    fn main_screen_member_leave_guild_click_sends_leave() {
         // Обычный участник выбранного сервера: «Покинуть сервер» —
         // единственная кнопка DANGER на экране.
         let ctx = egui::Context::default();

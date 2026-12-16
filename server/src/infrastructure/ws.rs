@@ -133,6 +133,7 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
     let ctx = SocketContext {
         user_id: outcome.identity.user_id,
         username: outcome.identity.username,
+        generation: connection.generation,
         session_token: presented_token.or(outcome.token),
         out_tx: out_tx.clone(),
     };
@@ -295,6 +296,61 @@ async fn route(
             container.guilds.on_revoke_invite(ctx, invite_id).await,
             false,
         ),
+        ClientMessage::ListChannels { guild_id } => (
+            container.channels.on_list_channels(ctx, guild_id).await,
+            false,
+        ),
+        ClientMessage::CreateChannel {
+            guild_id,
+            name,
+            channel_type,
+        } => (
+            container
+                .channels
+                .on_create_channel(ctx, guild_id, &name, channel_type)
+                .await,
+            false,
+        ),
+        ClientMessage::RenameChannel { channel_id, name } => (
+            container
+                .channels
+                .on_rename_channel(ctx, channel_id, &name)
+                .await,
+            false,
+        ),
+        ClientMessage::DeleteChannel { channel_id } => (
+            container.channels.on_delete_channel(ctx, channel_id).await,
+            false,
+        ),
+        ClientMessage::SubscribeChannel { channel_id } => {
+            (container.chat.on_subscribe(ctx, channel_id).await, false)
+        }
+        ClientMessage::UnsubscribeChannel { channel_id } => {
+            (container.chat.on_unsubscribe(ctx, channel_id).await, false)
+        }
+        ClientMessage::SendChatMessage {
+            channel_id,
+            request_id,
+            text,
+        } => (
+            container
+                .chat
+                .on_send(ctx, channel_id, &request_id, &text)
+                .await,
+            false,
+        ),
+        ClientMessage::LoadChannelHistory {
+            channel_id,
+            before_id,
+            after_id,
+            limit,
+        } => (
+            container
+                .chat
+                .on_history(ctx, channel_id, before_id, after_id, limit)
+                .await,
+            false,
+        ),
         ClientMessage::Mute { muted } => {
             container.audio.on_mute(ctx.user_id, muted);
             (vec![], false)
@@ -317,7 +373,13 @@ async fn route(
                     .await
                 {
                     Ok(()) => (vec![ServerMessage::PasswordChanged {}], true),
-                    Err(code) => (vec![ServerMessage::Error { code }], false),
+                    Err(code) => (
+                        vec![ServerMessage::Error {
+                            code,
+                            request_id: None,
+                        }],
+                        false,
+                    ),
                 }
             }
             // Сессия аутентифицированного соединения всегда имеет токен;
@@ -325,6 +387,7 @@ async fn route(
             None => (
                 vec![ServerMessage::Error {
                     code: ErrorCode::Unauthenticated,
+                    request_id: None,
                 }],
                 true,
             ),
@@ -340,10 +403,12 @@ async fn route(
 }
 
 /// Отключить соединение при завершении сокета: удалить из реестра и,
-/// если это текущее соединение пользователя, очистить голосовое состояние.
+/// если это текущее соединение пользователя, очистить голосовое
+/// состояние и подписки чата (рассылка пользователю прекращается).
 fn detach_connection(container: &Arc<ServerContainer>, connection: &Connection, user_id: u64) {
     if container.connections.remove(user_id, connection.generation) {
         container.voice.remove_user(user_id);
+        container.chat_subscriptions.remove_user(user_id);
     }
 }
 
@@ -352,7 +417,10 @@ fn text_message(msg: ServerMessage) -> Message {
 }
 
 fn error_message(code: ErrorCode) -> Message {
-    text_message(ServerMessage::Error { code })
+    text_message(ServerMessage::Error {
+        code,
+        request_id: None,
+    })
 }
 
 async fn send_error(ws: &mut WebSocket, code: ErrorCode) {

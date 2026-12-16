@@ -1,6 +1,6 @@
-//! Приложение старых комнат: персистентные данные комнаты (`rooms`),
-//! вход в голосовое присутствие и выход из него.
-//! Модель будет переведена на комнаты сообществ на этапе 08.
+//! Приложение каналов: старые комнаты (`rooms`, перенос на этапе 08)
+//! и комнаты серверов-сообществ (`channels`, этап 05): список,
+//! создание, переименование и удаление с проверкой членства и прав.
 
 pub mod code;
 pub mod handlers;
@@ -8,7 +8,7 @@ pub mod models;
 pub mod repositories;
 pub mod services;
 
-pub use handlers::RoomsHandler;
-pub use models::{RoomRecord, RoomsError};
-pub use repositories::RoomRepository;
-pub use services::RoomsService;
+pub use handlers::{ChannelsHandler, RoomsHandler};
+pub use models::{ChannelError, ChannelRecord, RoomRecord, RoomsError, DEFAULT_CHANNELS};
+pub use repositories::{ChannelRepository, RoomRepository};
+pub use services::{ChannelsService, RoomsService};

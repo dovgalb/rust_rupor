@@ -1,7 +1,6 @@
-//! Экраны приложения каналов: лобби и комната.
+//! Представления приложения каналов: основной экран сообщества
+//! (навигация по серверам и комнатам, этап 05).
 
-mod lobby;
-mod room;
+mod server_screen;
 
-pub use lobby::LobbyView;
-pub use room::RoomView;
+pub use server_screen::ServerScreen;

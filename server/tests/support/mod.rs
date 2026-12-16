@@ -217,9 +217,11 @@ impl WsClient {
     }
 
     /// Дождаться ошибки с конкретным кодом (прочие сообщения — паника).
+    /// Привязка ошибки к запросу чата (`request_id`) проверяется
+    /// через `recv_server` напрямую.
     pub async fn recv_error(&mut self, code: ErrorCode) {
         match self.recv_server().await {
-            ServerMessage::Error { code: got } if got == code => {}
+            ServerMessage::Error { code: got, .. } if got == code => {}
             other => panic!("expected error {code:?}, got {other:?}"),
         }
     }

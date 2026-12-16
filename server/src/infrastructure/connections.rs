@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use protocol::ServerMessage;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
+
+use crate::constants::OUT_CHANNEL_CAPACITY;
 
 /// Сообщение от приложения к задаче соединения.
 #[derive(Debug, PartialEq)]
@@ -25,17 +27,25 @@ pub enum OutMessage {
     Kick,
 }
 
-pub type OutSender = UnboundedSender<OutMessage>;
+/// Ограниченная очередь: один медленный клиент не съедает память
+/// сервера. Отправители используют `try_send`: при переполнении
+/// событие отбрасывается (аудиокадр устарел, событие чата
+/// восстанавливается загрузкой истории по курсору ID).
+pub type OutSender = Sender<OutMessage>;
+pub type OutReceiver = Receiver<OutMessage>;
 
-/// Создать канал для соединения.
-pub fn out_channel() -> (OutSender, UnboundedReceiver<OutMessage>) {
-    unbounded_channel()
+/// Создать канал для соединения (ёмкость [OUT_CHANNEL_CAPACITY]).
+pub fn out_channel() -> (OutSender, OutReceiver) {
+    channel(OUT_CHANNEL_CAPACITY)
 }
 
 /// Контекст пользователя одного сокета: идентифицирован аутентификацией.
 pub struct SocketContext {
     pub user_id: u64,
     pub username: String,
+    /// Поколение соединения в реестре: подписки чата привязываются
+    /// к нему, рассылка отбрасывает записи вытесненных сокетов.
+    pub generation: u64,
     /// Токен сессии этого соединения; нужен для `logout`.
     pub session_token: Option<String>,
     /// Канал этого сокета для рассылок (peer_joined, kick и т.д.).
@@ -85,8 +95,11 @@ impl ConnectionRegistry {
             },
         ) {
             Some(old) => {
-                // Старый сокет вытеснен: закрыть его.
-                let _ = old.tx.send(OutMessage::Kick);
+                // Старый сокет вытеснен: закрыть его. Очередь могла
+                // быть полна (медленный клиент): kick отбрасывается,
+                // но старый сокет безопасен — его поколение больше
+                // не текущее, рассылки его отсеивают.
+                let _ = old.tx.try_send(OutMessage::Kick);
                 true
             }
             None => false,
@@ -103,6 +116,14 @@ impl ConnectionRegistry {
     pub fn lookup(&self, user_id: u64) -> Option<OutSender> {
         let inner = self.lock();
         inner.get(&user_id).map(|handle| handle.tx.clone())
+    }
+
+    /// Поколение текущего соединения пользователя: `None` — не
+    /// подключён. Рассылки чата сверяют его с поколением в записи
+    /// подписки: вытесненный сокет не получает события.
+    pub fn generation_of(&self, user_id: u64) -> Option<u64> {
+        let inner = self.lock();
+        inner.get(&user_id).map(|handle| handle.generation)
     }
 
     /// Удалить соединение при закрытии сокета.
@@ -208,6 +229,26 @@ mod tests {
         // Текущее соединение удаляется штатно:lookup пуст.
         assert!(registry.remove(1, second.generation));
         assert!(registry.lookup(1).is_none());
+    }
+
+    #[test]
+    fn generation_of_tracks_current_socket() {
+        let registry = ConnectionRegistry::new();
+        assert_eq!(registry.generation_of(1), None);
+
+        let first = registry.register(1, out_channel().0);
+        assert_eq!(registry.generation_of(1), Some(first.generation));
+
+        // Новый сокет заменяет старый: поколение — новое.
+        let second = registry.register(1, out_channel().0);
+        assert_eq!(registry.generation_of(1), Some(second.generation));
+
+        // Очистка старой генерации не скрывает текущее соединение.
+        assert!(!registry.remove(1, first.generation));
+        assert_eq!(registry.generation_of(1), Some(second.generation));
+
+        assert!(registry.remove(1, second.generation));
+        assert_eq!(registry.generation_of(1), None);
     }
 
     #[test]

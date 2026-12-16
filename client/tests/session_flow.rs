@@ -84,7 +84,7 @@ fn ready_sets_identity_and_token_stays_out_of_snapshot() {
     let harness = harness_with_session("token-42", 7, "anya");
 
     let snapshot = harness.snapshot();
-    assert_eq!(snapshot.screen, Screen::Lobby);
+    assert_eq!(snapshot.screen, Screen::Main);
     assert_eq!(
         snapshot.identity,
         Some(Identity {
@@ -110,6 +110,7 @@ fn bad_password_shows_error_and_session_stays_alive() {
     });
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::BadPassword,
+        request_id: None,
     });
     harness.wait(|h| h.snapshot().error.as_deref() == Some("Неверный username или пароль"));
 
@@ -127,6 +128,7 @@ fn unauthenticated_error_ends_session_and_clears_token() {
     let harness = harness_with_session("token-42", 7, "anya");
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::Unauthenticated,
+        request_id: None,
     });
     // Токен недействителен: экран входа, переподключение невозможно
     // (итог без цикла повторов).
@@ -141,6 +143,7 @@ fn session_expired_error_ends_session_and_clears_token() {
     let harness = harness_with_session("token-42", 7, "anya");
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::SessionExpired,
+        request_id: None,
     });
     // Истечение сессии на активном сокете: тот же итог, что и
     // у недействительного токена.
@@ -158,12 +161,13 @@ fn session_replaced_keeps_token_for_explicit_reconnect() {
     let harness = harness_with_session("token-42", 7, "anya");
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::SessionReplaced,
+        request_id: None,
     });
     // Вытеснение сокета отличается от отзыва токена: токен действителен,
     // но соединение занято другим устройством. Возврат — явное
     // действие пользователя («Переподключиться»).
     harness.wait(|h| h.snapshot().status == "Выполнен вход с другого устройства");
-    assert_eq!(harness.snapshot().screen, Screen::Lobby);
+    assert_eq!(harness.snapshot().screen, Screen::Main);
     assert!(harness.snapshot().can_reconnect);
 }
 
@@ -188,6 +192,7 @@ fn too_many_requests_shows_error_and_session_stays_alive() {
     });
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::TooManyRequests,
+        request_id: None,
     });
     harness.wait(|h| {
         h.snapshot()
@@ -233,6 +238,7 @@ fn address_change_does_not_send_previous_server_token() {
     });
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::BadPassword,
+        request_id: None,
     });
     harness.close_connection();
     // Сессия B должна хотя бы начаться: dial выполняется после очистки
@@ -276,7 +282,9 @@ fn room_state_starts_audio_once_and_repeated_state_only_resets() {
         room: room_info(),
         members: members.clone(),
     });
-    harness.wait(|h| h.snapshot().screen == Screen::Room);
+    // Голосовое подключение не меняет экран: основной экран
+    // сообщества остаётся, звонок — его часть.
+    harness.wait(|h| h.snapshot().screen == Screen::Main && h.snapshot().room.is_some());
     harness.wait(|h| h.audio.start_count() == 1);
     assert!(harness.audio.running());
 
@@ -301,12 +309,10 @@ fn leave_room_sends_command_stops_audio_and_clears_state() {
     harness.wait(|h| h.audio.start_count() == 1);
 
     harness.commands(UiCommand::LeaveRoom);
-    // Сервер на leave не отвечает: чистка оптимистичная.
-    harness.wait(|h| {
-        h.snapshot().room.is_none()
-            && h.snapshot().screen == Screen::Lobby
-            && h.audio.stop_count() >= 1
-    });
+    // Сервер на leave не отвечает: чистка оптимистичная. Экран не
+    // меняется: голосовое подключение — часть основного экрана.
+    harness.wait(|h| h.snapshot().room.is_none() && h.audio.stop_count() >= 1);
+    assert_eq!(harness.snapshot().screen, Screen::Main);
     assert!(harness.sent_contains(&ClientMessage::LeaveRoom {}));
 }
 
@@ -325,7 +331,7 @@ fn disconnect_stops_audio_and_reports_lost_connection() {
         snapshot.status == "Соединение потеряно"
             && !snapshot.connected
             && snapshot.room.is_none()
-            && snapshot.screen == Screen::Lobby
+            && snapshot.screen == Screen::Main
     });
     // Личность и токен сохранены: переподключение возможно.
     assert!(harness.snapshot().identity.is_some());
@@ -373,13 +379,13 @@ fn reconnect_uses_token_from_internal_state() {
         })
     });
 
-    // Auth не несёт токен: личность восстанавливается, экран — лобби.
+    // Auth не несёт токен: личность восстанавливается, экран — основной.
     harness.push_server(&ServerMessage::Ready {
         token: None,
         user_id: 7,
         username: "anya".into(),
     });
-    harness.wait(|h| h.snapshot().connected && h.snapshot().screen == Screen::Lobby);
+    harness.wait(|h| h.snapshot().connected && h.snapshot().screen == Screen::Main);
 }
 
 #[test]
@@ -465,7 +471,7 @@ fn speaking_highlight_follows_clock() {
             muted: false,
         }],
     });
-    harness.wait(|h| h.snapshot().screen == Screen::Room);
+    harness.wait(|h| h.snapshot().room.is_some());
 
     harness.push_binary([frame::build_header(8, 1).as_slice(), b"x"].concat());
     harness.wait(|h| h.snapshot().speaking.contains(&8));
@@ -517,5 +523,5 @@ fn malformed_json_is_ignored_and_session_survives() {
         room: room_info(),
         members: vec![],
     });
-    harness.wait(|h| h.snapshot().screen == Screen::Room);
+    harness.wait(|h| h.snapshot().room.is_some());
 }

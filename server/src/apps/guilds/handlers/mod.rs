@@ -180,7 +180,10 @@ impl GuildHandler {
                         continue;
                     }
                     if let Some(tx) = self.connections.lookup(user_id) {
-                        let _ = tx.send(OutMessage::Server(msg.clone()));
+                        // Ограниченная очередь: при переполнении
+                        // событие отбрасывается, состояние
+                        // восстановится переподключением.
+                        let _ = tx.try_send(OutMessage::Server(msg.clone()));
                     }
                 }
             }
@@ -194,7 +197,10 @@ impl GuildHandler {
 }
 
 fn error_message(code: ErrorCode) -> ServerMessage {
-    ServerMessage::Error { code }
+    ServerMessage::Error {
+        code,
+        request_id: None,
+    }
 }
 
 fn guild_to_info(guild: GuildRecord) -> GuildInfo {

@@ -71,7 +71,7 @@ fn ready_requests_guild_list() {
         guilds: vec![guild(GUILD_ID, "Разработка", MY_ID)],
     });
     harness.wait(|h| h.snapshot().guilds.len() == 1);
-    assert_eq!(harness.snapshot().screen, Screen::Lobby);
+    assert_eq!(harness.snapshot().screen, Screen::Main);
 }
 
 #[test]
@@ -270,7 +270,10 @@ fn guild_errors_are_shown_and_session_survives() {
             "Владелец не может покинуть свой сервер",
         ),
     ] {
-        harness.push_server(&ServerMessage::Error { code });
+        harness.push_server(&ServerMessage::Error {
+            code,
+            request_id: None,
+        });
         harness.wait(|h| h.snapshot().error.as_deref() == Some(text));
         assert!(harness.snapshot().connected, "сессия живёт после ошибки");
     }
@@ -283,6 +286,18 @@ fn logout_clears_guild_state() {
         guild_id: Some(GUILD_ID),
     });
     harness.wait(|h| h.snapshot().selected_guild == Some(GUILD_ID));
+    // Комнаты выбранного сервера загружены: при выходе очищаются.
+    harness.push_server(&ServerMessage::ChannelList {
+        guild_id: GUILD_ID,
+        channels: vec![protocol::ChannelInfo {
+            id: 10,
+            guild_id: GUILD_ID,
+            name: "общий".into(),
+            channel_type: protocol::ChannelType::Text,
+            position: 0,
+        }],
+    });
+    harness.wait(|h| h.snapshot().channels.len() == 1);
 
     harness.commands(UiCommand::Logout);
     harness.wait(|h| h.snapshot().screen == Screen::Auth);
@@ -292,4 +307,6 @@ fn logout_clears_guild_state() {
     assert!(snapshot.guild_members.is_empty());
     assert!(snapshot.guild_invites.is_empty());
     assert_eq!(snapshot.selected_guild, None);
+    assert!(snapshot.channels.is_empty());
+    assert_eq!(snapshot.selected_channel, None);
 }

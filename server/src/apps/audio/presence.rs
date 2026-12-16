@@ -184,9 +184,11 @@ impl VoicePresence {
             if member.user_id == sender_user_id {
                 continue;
             }
+            // Ограниченная очередь сокета: устаревший аудиокадр
+            // при переполнении отбрасывается (это VoIP-трафик).
             let _ = member
                 .tx
-                .send(crate::infrastructure::connections::OutMessage::Binary(
+                .try_send(crate::infrastructure::connections::OutMessage::Binary(
                     frame.clone(),
                 ));
         }
@@ -226,9 +228,11 @@ impl VoicePresence {
             if member.user_id == except_user_id {
                 continue;
             }
+            // Ограниченная очередь сокета: при переполнении событие
+            // отбрасывается, состояние восстановится переподключением.
             let _ = member
                 .tx
-                .send(crate::infrastructure::connections::OutMessage::Server(
+                .try_send(crate::infrastructure::connections::OutMessage::Server(
                     msg.clone(),
                 ));
         }
@@ -255,7 +259,7 @@ mod tests {
     }
 
     /// Вычитать все сообщения из приёмника (в порядке доставки).
-    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<OutMessage>) -> Vec<OutMessage> {
+    fn drain(rx: &mut tokio::sync::mpsc::Receiver<OutMessage>) -> Vec<OutMessage> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             out.push(msg);

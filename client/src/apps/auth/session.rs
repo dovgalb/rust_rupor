@@ -182,6 +182,8 @@ async fn run_session(
         st.guild_members.clear();
         st.guild_invites.clear();
         st.last_invite_code = None;
+        st.channels.clear();
+        st.selected_channel = None;
         match end {
             SessionEnd::Logout => {
                 // Разлогин: возвращаемся на экран авторизации.
@@ -205,7 +207,7 @@ async fn run_session(
             SessionEnd::Replaced => {
                 // Вытеснение сокета: токен действителен, но соединение
                 // занято другим устройством. Возврат — явное
-                // действие («Переподключиться» в лобби).
+                // действие («Переподключиться» на основном экране).
                 st.status = "Выполнен вход с другого устройства".into();
             }
             SessionEnd::Disconnect => {
@@ -260,7 +262,7 @@ async fn on_server_message(
             guild_commands::list_guilds(session).await;
             None
         }
-        ServerMessage::Error { code } => auth_handlers::on_error(code, deps),
+        ServerMessage::Error { code, .. } => auth_handlers::on_error(code, deps),
         ServerMessage::RoomState { room, members } => {
             events::on_room_state(session, room, members, deps);
             None
@@ -331,6 +333,36 @@ async fn on_server_message(
             guild_events::on_invite_revoked(deps, invite_id);
             None
         }
+        ServerMessage::ChannelList { guild_id, channels } => {
+            events::on_channel_list(deps, guild_id, channels);
+            None
+        }
+        ServerMessage::ChannelCreated { channel } => {
+            events::on_channel_created(deps, channel);
+            None
+        }
+        ServerMessage::ChannelRenamed {
+            guild_id,
+            channel_id,
+            name,
+        } => {
+            events::on_channel_renamed(deps, guild_id, channel_id, name);
+            None
+        }
+        ServerMessage::ChannelDeleted {
+            guild_id,
+            channel_id,
+        } => {
+            events::on_channel_deleted(deps, guild_id, channel_id);
+            None
+        }
+        // Текстовый чат (этап 06): транспорт принимает события
+        // подписки, истории, подтверждения и рассылки; обработка и
+        // отображение — экран чата (этап 07). Сессия не прерывается.
+        ServerMessage::ChannelSubscribed { .. }
+        | ServerMessage::ChannelHistory { .. }
+        | ServerMessage::ChatMessageSent { .. }
+        | ServerMessage::ChatMessagePosted { .. } => None,
     }
 }
 
@@ -387,6 +419,26 @@ async fn handle_ui_command(
         }
         UiCommand::RevokeInvite { invite_id } => {
             guild_commands::revoke_invite(session, invite_id).await;
+            None
+        }
+        UiCommand::SelectChannel { channel_id } => {
+            commands::select_channel(deps, channel_id);
+            None
+        }
+        UiCommand::CreateChannel {
+            guild_id,
+            name,
+            channel_type,
+        } => {
+            commands::create_channel(session, guild_id, name, channel_type).await;
+            None
+        }
+        UiCommand::RenameChannel { channel_id, name } => {
+            commands::rename_channel(session, channel_id, name).await;
+            None
+        }
+        UiCommand::DeleteChannel { channel_id } => {
+            commands::delete_channel(session, channel_id).await;
             None
         }
         UiCommand::Logout => {

@@ -2,4 +2,5 @@
 
 pub mod codec;
 pub mod mixer;
+pub mod resample;
 pub mod streams;

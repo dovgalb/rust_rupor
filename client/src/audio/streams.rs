@@ -8,8 +8,11 @@
 //! * приём: кадры → поток-миксер (декодирование на пире, джиттер-буфер
 //!   60 мс, суммирование с насыщением) → rtrb-кольцо → колбэк playback.
 //!
-//! Формат железа запрашивается сразу по аудиоконтракту (48 kHz, mono,
-//! i16): хосты Windows/macOS мостят отличия буфера и внутреннего формата.
+//! Частота железа согласуется с аудиоконтрактом: если устройство держит
+//! контрактные 48 kHz — берём их, иначе берём дефолтный формат устройства
+//! (например, BT-гарнитура в режиме Hands-Free живёт на 16/24 kHz) и
+//! ресемплим между железом и контрактом. Каналы всегда mono, формат
+//! сэмплов мостят хосты Windows/macOS.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +26,11 @@ use protocol::frame;
 
 use super::codec::{self, AudioCodec, CodecError};
 use super::mixer::{JitterBuffer, mix};
+use super::resample::LinearResampler;
 
-/// Ёмкость кольцевых буферов в сэмплах (1 секунда при 48 kHz).
+/// Ёмкость кольцевых буферов в сэмплах (1 секунда при 48 kHz). Кольца
+/// хранят сэмплы частоты железа: при более низкой частоте буфер
+/// пропорционально длиннее, при более высокой — короче.
 const RING_SAMPLES: usize = 48_000;
 
 /// Максимум сэмплов, обрабатываемых за один проход колбэка cpal.
@@ -93,12 +99,12 @@ impl AudioSession {
             .default_output_device()
             .ok_or(AudioError::NoOutputDevice)?;
 
-        // Аудиоконтракт запрашивается у железа напрямую.
-        let config = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: protocol::audio::SAMPLE_RATE_HZ,
-            buffer_size: cpal::BufferSize::Default,
-        };
+        // Частота железа согласуется с контрактом: 48 kHz, если устройство
+        // их держит, иначе дефолтный формат устройства. Отличие от
+        // контракта сглаживает ресемплер на путях захвата и
+        // воспроизведения.
+        let input_rate = input_hardware_rate(&input_device)?;
+        let output_rate = output_hardware_rate(&output_device)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let mute = Arc::new(AtomicBool::new(false));
@@ -109,7 +115,7 @@ impl AudioSession {
         // --- захват: колбэк → rtrb → энкодер ---
         let (mut capture_prod, capture_cons) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
         let input_stream = input_device.build_input_stream(
-            config,
+            stream_config(input_rate),
             {
                 move |data: &[i16], _| {
                     // Колбэк: без аллокаций/логов/блокировок. Кольцо
@@ -139,7 +145,15 @@ impl AudioSession {
             thread::Builder::new()
                 .name("rupor-encode".into())
                 .spawn(move || {
-                    encoder_loop(stop, mute, stream_error, user_id, capture_cons, frames_tx);
+                    encoder_loop(
+                        stop,
+                        mute,
+                        stream_error,
+                        user_id,
+                        capture_cons,
+                        input_rate,
+                        frames_tx,
+                    );
                 })
                 .expect("spawn encode thread")
         };
@@ -147,7 +161,7 @@ impl AudioSession {
         // --- воспроизведение: миксер → rtrb → колбэк ---
         let (playback_prod, mut playback_cons) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
         let output_stream = output_device.build_output_stream(
-            config,
+            stream_config(output_rate),
             {
                 move |data: &mut [f32], _| {
                     // Колбэк: без аллокаций/логов/блокировок. Недозапол-
@@ -182,7 +196,9 @@ impl AudioSession {
             let stream_error = stream_error.clone();
             thread::Builder::new()
                 .name("rupor-mix".into())
-                .spawn(move || mixer_loop(stop, stream_error, events_rx, playback_prod))
+                .spawn(move || {
+                    mixer_loop(stop, stream_error, events_rx, output_rate, playback_prod)
+                })
                 .expect("spawn mixer thread")
         };
 
@@ -228,13 +244,68 @@ fn report_stream_error(stream_error: &Mutex<Option<String>>) {
     }
 }
 
+/// Частота железа для потока захвата: контрактные 48 kHz, если устройство
+/// их поддерживает, иначе дефолтный формат устройства.
+fn input_hardware_rate(device: &cpal::Device) -> Result<u32, AudioError> {
+    let default_rate = device.default_input_config()?.sample_rate();
+    let ranges: Vec<(u32, u32)> = device
+        .supported_input_configs()?
+        .map(|config| (config.min_sample_rate(), config.max_sample_rate()))
+        .collect();
+    Ok(pick_rate(
+        &ranges,
+        default_rate,
+        protocol::audio::SAMPLE_RATE_HZ,
+    ))
+}
+
+/// Частота железа для потока воспроизведения (см. `input_hardware_rate`).
+fn output_hardware_rate(device: &cpal::Device) -> Result<u32, AudioError> {
+    let default_rate = device.default_output_config()?.sample_rate();
+    let ranges: Vec<(u32, u32)> = device
+        .supported_output_configs()?
+        .map(|config| (config.min_sample_rate(), config.max_sample_rate()))
+        .collect();
+    Ok(pick_rate(
+        &ranges,
+        default_rate,
+        protocol::audio::SAMPLE_RATE_HZ,
+    ))
+}
+
+/// Выбор частоты: контрактная, если попадает в поддерживаемые диапазоны
+/// устройства, иначе дефолтный формат (заведомо рабочий на устройстве).
+fn pick_rate(ranges: &[(u32, u32)], default_rate: u32, contract_rate: u32) -> u32 {
+    if ranges
+        .iter()
+        .any(|(min, max)| *min <= contract_rate && contract_rate <= *max)
+    {
+        contract_rate
+    } else {
+        default_rate
+    }
+}
+
+/// Конфиг потока железа: mono, заданная частота, буфер по умолчанию.
+fn stream_config(sample_rate: u32) -> cpal::StreamConfig {
+    cpal::StreamConfig {
+        channels: 1,
+        sample_rate,
+        buffer_size: cpal::BufferSize::Default,
+    }
+}
+
 /// Поток-энкодер: кадры 20 мс из кольца → Opus → заголовок → сеть.
+///
+/// Кольцо хранит сэмплы частоты железа; если она отличается от контрактной
+/// (48 kHz), сэмплы ресемплируются перед кодированием.
 fn encoder_loop(
     stop: Arc<AtomicBool>,
     mute: Arc<AtomicBool>,
     stream_error: Arc<Mutex<Option<String>>>,
     user_id: u64,
     mut capture_cons: rtrb::Consumer<i16>,
+    input_rate: u32,
     frames_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let mut codec = match codec::new_encode_codec() {
@@ -244,30 +315,44 @@ fn encoder_loop(
             return;
         }
     };
-    let mut pcm = [0i16; FRAME_SAMPLES];
+    let contract_rate = protocol::audio::SAMPLE_RATE_HZ;
+    let resample = input_rate != contract_rate;
+    let mut resampler = LinearResampler::new(input_rate, contract_rate);
+    let mut hardware = [0i16; FRAME_SAMPLES];
+    // Накопитель контрактной частоты: кадр кодируется только целиком.
+    let mut pcm: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 2);
     let mut seq: u32 = 0;
 
-    while !stop.load(Ordering::Relaxed) {
+    'outer: while !stop.load(Ordering::Relaxed) {
         report_stream_error(&stream_error);
-        match capture_cons.pop_entire_slice(&mut pcm) {
-            Ok(()) => {
-                if mute.load(Ordering::Relaxed) {
-                    // Mute: кадр вычитан из кольца, но не кодируется.
-                    continue;
-                }
-                match codec.encode(&pcm) {
-                    Ok(payload) => {
-                        let mut frame = frame::build_header(user_id, seq).to_vec();
-                        frame.extend_from_slice(&payload);
-                        if frames_tx.send(frame).is_err() {
-                            break; // сетевой поток завершён
-                        }
-                    }
-                    Err(e) => eprintln!("opus encode: {e}"),
-                }
-                seq = seq.wrapping_add(1);
+        let (filled, _) = capture_cons.pop_partial_slice(&mut hardware);
+        if filled.is_empty() {
+            thread::sleep(ENCODER_POLL);
+            continue;
+        }
+        if resample {
+            resampler.process(filled, &mut pcm);
+        } else {
+            pcm.extend_from_slice(filled);
+        }
+        while pcm.len() >= FRAME_SAMPLES {
+            if mute.load(Ordering::Relaxed) {
+                // Mute: кадр вычитан из накопителя, но не кодируется.
+                pcm.drain(..FRAME_SAMPLES);
+                continue;
             }
-            Err(_) => thread::sleep(ENCODER_POLL),
+            match codec.encode(&pcm[..FRAME_SAMPLES]) {
+                Ok(payload) => {
+                    let mut frame = frame::build_header(user_id, seq).to_vec();
+                    frame.extend_from_slice(&payload);
+                    if frames_tx.send(frame).is_err() {
+                        break 'outer; // сетевой поток завершён
+                    }
+                }
+                Err(e) => eprintln!("opus encode: {e}"),
+            }
+            seq = seq.wrapping_add(1);
+            pcm.drain(..FRAME_SAMPLES);
         }
     }
 }
@@ -279,13 +364,20 @@ struct PeerSlot {
 }
 
 /// Поток-миксер: тик 20 мс — вычит события пиров, декодирует кадры,
-/// смешивает и кладёт микс в кольцо воспроизведения.
+/// смешивает и кладёт микс в кольцо воспроизведения. Микс всегда в
+/// контрактной частоте (48 kHz); если железо играет на другой частоте,
+/// микс ресемплится перед записью в кольцо.
 fn mixer_loop(
     stop: Arc<AtomicBool>,
     stream_error: Arc<Mutex<Option<String>>>,
     events_rx: std::sync::mpsc::Receiver<AudioEvent>,
+    output_rate: u32,
     mut playback_prod: rtrb::Producer<i16>,
 ) {
+    let contract_rate = protocol::audio::SAMPLE_RATE_HZ;
+    let resample = output_rate != contract_rate;
+    let mut resampler = LinearResampler::new(contract_rate, output_rate);
+    let mut resampled: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES);
     let mut slots: HashMap<u64, PeerSlot> = HashMap::new();
     let mut decode_buf = vec![0i16; codec::DECODE_BUFFER_SAMPLES];
 
@@ -340,11 +432,46 @@ fn mixer_loop(
         if !frames.is_empty() {
             let refs: Vec<&[i16]> = frames.iter().map(|f| f.as_slice()).collect();
             let mixed = mix(&refs);
+            let sample: &[i16] = if resample {
+                resampled.clear();
+                resampler.process(&mixed, &mut resampled);
+                &resampled
+            } else {
+                &mixed
+            };
             // Кольцо переполнено (отставание воспроизведения) — кадр
             // отбрасывается целиком.
-            let _ = playback_prod.push_entire_slice(&mixed);
+            if !sample.is_empty() {
+                let _ = playback_prod.push_entire_slice(sample);
+            }
         }
 
         thread::sleep(MIXER_TICK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_rate;
+
+    /// Контрактная частота предпочитается, если устройство её держит.
+    #[test]
+    fn contract_rate_wins_when_supported() {
+        let ranges = [(8_000u32, 8_000), (44_100, 48_000)];
+        assert_eq!(pick_rate(&ranges, 44_100, 48_000), 48_000);
+    }
+
+    /// Без контрактной частоты берётся дефолтный формат устройства
+    /// (сценарий BT-гарнитуры в режиме Hands-Free).
+    #[test]
+    fn default_rate_when_contract_unsupported() {
+        let ranges = [(8_000u32, 8_000), (16_000, 16_000), (24_000, 24_000)];
+        assert_eq!(pick_rate(&ranges, 24_000, 48_000), 24_000);
+    }
+
+    /// Пустой список диапазонов — остаётся только дефолтный формат.
+    #[test]
+    fn default_rate_when_no_ranges() {
+        assert_eq!(pick_rate(&[], 16_000, 48_000), 16_000);
     }
 }

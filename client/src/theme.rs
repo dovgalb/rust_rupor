@@ -1,0 +1,109 @@
+//! Визуальная тема клиента: тёмная палитра, акцентный цвет и отступы.
+//!
+//! Все цвета и размеры собраны здесь, чтобы экраны не дублировали
+//! значения и оформление можно было менять в одном месте.
+
+use eframe::egui;
+use eframe::egui::style::WidgetVisuals;
+use eframe::egui::{Color32, CornerRadius, CursorIcon, Margin, Stroke};
+
+/// Фон окна и панелей.
+pub const BG: Color32 = Color32::from_rgb(22, 24, 29);
+/// Фон карточек-секций.
+pub const CARD: Color32 = Color32::from_rgb(31, 34, 41);
+/// Фон полей ввода.
+pub const INPUT_BG: Color32 = Color32::from_rgb(15, 17, 21);
+/// Акцент: главная кнопка, выделение, рамка сфокусированного поля.
+pub const ACCENT: Color32 = Color32::from_rgb(88, 102, 241);
+/// Фон кнопок в покое.
+pub const BUTTON_BG: Color32 = Color32::from_rgb(55, 60, 70);
+/// Фон кнопок при наведении.
+pub const BUTTON_HOVER_BG: Color32 = Color32::from_rgb(70, 76, 88);
+/// Фон кнопок при нажатии.
+pub const BUTTON_ACTIVE_BG: Color32 = Color32::from_rgb(45, 49, 58);
+/// Основной текст.
+pub const TEXT: Color32 = Color32::from_rgb(222, 225, 230);
+/// Вторичный текст: подписи, подсказки, статусы.
+pub const TEXT_WEAK: Color32 = Color32::from_rgb(148, 155, 165);
+/// Предупреждение (например, нет соединения с сервером).
+pub const WARN: Color32 = Color32::from_rgb(250, 166, 26);
+/// Ошибка.
+pub const ERROR: Color32 = Color32::from_rgb(240, 71, 71);
+/// Кнопка разрушающего действия («Покинуть комнату»).
+pub const DANGER: Color32 = Color32::from_rgb(218, 55, 60);
+/// Индикатор «говорит» рядом с именем участника.
+pub const SPEAKING: Color32 = Color32::from_rgb(67, 181, 129);
+/// Точка-индикатор для участника, который не говорит.
+pub const IDLE_DOT: Color32 = Color32::from_rgb(110, 116, 128);
+/// Неделимая линия для разделителей.
+pub const LINE_COLOR: Color32 = Color32::from_gray(48);
+
+/// Применить тему к контексту egui: цвета, отступы и размеры шрифтов.
+pub fn apply(ctx: &egui::Context) {
+    ctx.set_visuals(visuals());
+    ctx.all_styles_mut(style);
+}
+
+fn visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = BG;
+    visuals.panel_fill = BG;
+    visuals.window_stroke = Stroke::NONE;
+    visuals.extreme_bg_color = INPUT_BG;
+    visuals.text_edit_bg_color = Some(INPUT_BG);
+    visuals.faint_bg_color = CARD;
+    visuals.hyperlink_color = ACCENT;
+    visuals.warn_fg_color = WARN;
+    visuals.error_fg_color = ERROR;
+    visuals.weak_text_color = Some(TEXT_WEAK);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.interact_cursor = Some(CursorIcon::PointingHand);
+
+    // Неинтерактивные элементы: текст основной яркости, разделители — деликатные.
+    visuals.widgets.noninteractive = WidgetVisuals {
+        bg_fill: BG,
+        weak_bg_fill: BG,
+        bg_stroke: Stroke::new(1.0, LINE_COLOR),
+        fg_stroke: Stroke::new(1.0, TEXT),
+        corner_radius: CornerRadius::same(6),
+        expansion: 0.0,
+    };
+    // Кнопки: сланец в покое, светлее при наведении, темнее при нажатии.
+    visuals.widgets.inactive = button_visuals(BUTTON_BG, TEXT);
+    visuals.widgets.hovered = button_visuals(BUTTON_HOVER_BG, Color32::WHITE);
+    visuals.widgets.active = button_visuals(BUTTON_ACTIVE_BG, TEXT);
+    visuals
+}
+
+fn button_visuals(bg: Color32, text: Color32) -> WidgetVisuals {
+    WidgetVisuals {
+        bg_fill: bg,
+        weak_bg_fill: bg,
+        bg_stroke: Stroke::NONE,
+        fg_stroke: Stroke::new(1.0, text),
+        corner_radius: CornerRadius::same(8),
+        expansion: 0.0,
+    }
+}
+
+fn style(style: &mut egui::Style) {
+    // Чуть больше воздуха между виджетами, чем по умолчанию.
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.window_margin = Margin::same(16);
+    style.spacing.button_padding = egui::vec2(14.0, 6.0);
+    style.spacing.interact_size = egui::vec2(40.0, 24.0);
+    // Основной текст и заголовки чуть крупнее дефолтных.
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(20.0, egui::FontFamily::Proportional),
+    );
+}

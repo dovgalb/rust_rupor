@@ -79,7 +79,10 @@ mod tests {
 
     #[test]
     fn too_short_frame_is_rejected() {
-        assert_eq!(parse_header(&[0u8; HEADER_LEN - 1]), Err(FrameError::TooShort));
+        assert_eq!(
+            parse_header(&[0u8; HEADER_LEN - 1]),
+            Err(FrameError::TooShort)
+        );
         assert_eq!(parse_header(&[]), Err(FrameError::TooShort));
     }
 

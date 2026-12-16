@@ -7,7 +7,7 @@ mod support;
 
 use std::time::Duration;
 
-use protocol::{ServerMessage, frame};
+use protocol::{frame, ServerMessage};
 use support::{TestServer, WsClient};
 
 /// Собрать валидный бинарный кадр: заголовок + псевдо-payload.
@@ -22,10 +22,7 @@ fn test_frame(user_id: u64, seq: u32) -> Vec<u8> {
 /// Убедиться, что в течение короткого окна кадры не приходят.
 async fn expect_no_binary(client: &mut WsClient) {
     let result = tokio::time::timeout(Duration::from_millis(300), client.recv_binary()).await;
-    assert!(
-        result.is_err(),
-        "ожидалось отсутствие кадров, получен кадр"
-    );
+    assert!(result.is_err(), "ожидалось отсутствие кадров, получен кадр");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -36,7 +33,9 @@ async fn relay_frame_to_everyone_except_sender() {
     let (mut third, _) = WsClient::register(&server.url, "third", "secret123").await;
 
     first
-        .send(&protocol::ClientMessage::CreateRoom { name: "relay".into() })
+        .send(&protocol::ClientMessage::CreateRoom {
+            name: "relay".into(),
+        })
         .await;
     let code = match first.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
@@ -51,7 +50,7 @@ async fn relay_frame_to_everyone_except_sender() {
     }
     let _ = first.recv_server().await; // peer_joined(second)
     let _ = first.recv_server().await; // peer_joined(third)
-    // Второй уже был в комнате, когда входил третий: вычитываем peer_joined.
+                                       // Второй уже был в комнате, когда входил третий: вычитываем peer_joined.
     let _ = second.recv_server().await; // peer_joined(third)
 
     let frame = test_frame(first_id, 1);
@@ -78,7 +77,9 @@ async fn oversized_frame_is_dropped_and_connection_survives() {
     let (mut second, _) = WsClient::register(&server.url, "second", "secret123").await;
 
     first
-        .send(&protocol::ClientMessage::CreateRoom { name: "size".into() })
+        .send(&protocol::ClientMessage::CreateRoom {
+            name: "size".into(),
+        })
         .await;
     let code = match first.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
@@ -113,7 +114,9 @@ async fn frames_without_room_are_dropped() {
 
     // Соединения живы: текстовые сообщения по-прежнему обрабатываются.
     first
-        .send(&protocol::ClientMessage::CreateRoom { name: "alone".into() })
+        .send(&protocol::ClientMessage::CreateRoom {
+            name: "alone".into(),
+        })
         .await;
     match first.recv_server().await {
         ServerMessage::RoomState { .. } => {}

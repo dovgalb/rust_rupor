@@ -1,7 +1,9 @@
 //! Этап 2 ТЗ: регистрация, логин, логаут, сессии.
 //!
-//! Покрывает: хэш пароля (юнит-тесты в auth.rs), уникальность username
-//! без учёта регистра, неверный пароль, протухший (удалённый) токен.
+//! Покрывает: хэш пароля (юнит-тесты в apps/auth/security.rs),
+//! уникальность username без учёта регистра, неверный пароль,
+//! протухший (удалённый) токен, откат регистрации при сбое записи
+//! сессии (Unit of Work).
 
 mod support;
 
@@ -171,7 +173,9 @@ async fn bad_username_and_bad_version_are_rejected() {
             version: PROTOCOL_VERSION + 100,
         })
         .await;
-    wrong_version.recv_error(ErrorCode::UnsupportedVersion).await;
+    wrong_version
+        .recv_error(ErrorCode::UnsupportedVersion)
+        .await;
     wrong_version.expect_closed().await;
 }
 
@@ -200,4 +204,61 @@ async fn short_password_is_rejected_on_register_and_login() {
         })
         .await;
     client.recv_error(ErrorCode::BadPassword).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_session_save_rolls_back_user_creation() {
+    let server = TestServer::start().await;
+
+    // Сбой сохранения сессии на уровне БД: триггер прерывает
+    // INSERT INTO sessions. Пользователь уже вставлен в той же
+    // транзакции — Unit of Work обязан откатить всё.
+    sqlx::query(
+        "CREATE TRIGGER fail_session_insert BEFORE INSERT ON sessions \
+         BEGIN SELECT RAISE(ABORT, 'test: forced session failure'); END;",
+    )
+    .execute(server.pool())
+    .await
+    .expect("create trigger");
+
+    let mut client = WsClient::connect(&server.url).await;
+    client
+        .send(&ClientMessage::Register {
+            username: "ivan".into(),
+            password: "secret123".into(),
+            version: PROTOCOL_VERSION,
+        })
+        .await;
+    client.recv_error(ErrorCode::Internal).await;
+
+    // Пользователь не остался в БД: транзакция откатана полностью.
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE username_norm = 'ivan'")
+        .fetch_one(server.pool())
+        .await
+        .expect("count users");
+    assert_eq!(count.0, 0, "пользователь не должен выжить после отката");
+    let sessions: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions")
+        .fetch_one(server.pool())
+        .await
+        .expect("count sessions");
+    assert_eq!(sessions.0, 0, "сессия не должна создаться");
+
+    // Убираем сбой: повторная регистрация с тем же именем успешна.
+    sqlx::query("DROP TRIGGER fail_session_insert")
+        .execute(server.pool())
+        .await
+        .expect("drop trigger");
+
+    let mut client = WsClient::connect(&server.url).await;
+    client
+        .send(&ClientMessage::Register {
+            username: "ivan".into(),
+            password: "secret123".into(),
+            version: PROTOCOL_VERSION,
+        })
+        .await;
+    let (user_id, username, token) = client.recv_ready().await;
+    assert!(user_id > 0);
+    assert_eq!(username, "ivan");
+    assert!(token.is_some(), "register возвращает новый токен сессии");
 }

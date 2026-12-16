@@ -1,23 +1,32 @@
 //! Тестовая инфраструктура: живой сервер на случайном порту и
 //! WebSocket-клиент для протокольных проверок.
+//!
+//! Сервер собирается через ту же точку входа, что и бинарник
+//! ([server::di::ServerContainer]), с временной базой SQLite.
+//! Прямой доступ к БД даёт [TestServer::pool] — для проверок состояния
+//! хранилища и внедрения сбоев на уровне БД.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage};
+use protocol::{ClientMessage, ErrorCode, ServerMessage, PROTOCOL_VERSION};
+use sqlx::sqlite::SqlitePool;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use server::di::ServerContainer;
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Сервер на `127.0.0.1:0` с временной базой SQLite.
 pub struct TestServer {
     pub url: String,
+    pool: SqlitePool,
     db_path: PathBuf,
     handle: Option<JoinHandle<()>>,
 }
@@ -32,26 +41,32 @@ impl TestServer {
         // Файл от предыдущего запуска ломал бы предпосылки тестов.
         let _ = std::fs::remove_file(&db_path);
 
-        let db = server::db::Db::connect(&db_path)
+        // Та же точка сборки, что и у бинарника сервера:
+        // подключение к БД, миграции и wiring слоёв.
+        let container = ServerContainer::connect(&db_path)
             .await
             .expect("db connect");
-        let state = Arc::new(server::AppState {
-            db,
-            hub: server::rooms::Hub::new(),
-        });
+        let pool = container.db.pool().clone();
+        let app = server::router(Arc::new(container));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr: SocketAddr = listener.local_addr().expect("local addr");
-        let app = server::router(state);
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve");
         });
 
         TestServer {
             url: format!("ws://{addr}/ws"),
+            pool,
             db_path,
             handle: Some(handle),
         }
+    }
+
+    // В отдельных тестовых бинарях pool не используется.
+    #[allow(dead_code)]
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 }
 
@@ -147,11 +162,9 @@ impl WsClient {
 
     /// Дождаться ошибки с конкретным кодом (прочие сообщения — паника).
     pub async fn recv_error(&mut self, code: ErrorCode) {
-        loop {
-            match self.recv_server().await {
-                ServerMessage::Error { code: got } if got == code => return,
-                other => panic!("expected error {code:?}, got {other:?}"),
-            }
+        match self.recv_server().await {
+            ServerMessage::Error { code: got } if got == code => {}
+            other => panic!("expected error {code:?}, got {other:?}"),
         }
     }
 

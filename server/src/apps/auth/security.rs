@@ -1,13 +1,15 @@
 //! Пароли (Argon2id) и сессии (случайный токен, в БД только SHA-256).
+//! Чистые функции без I/O; интеграционные проверки (хэш пароля,
+//! уникальность, токены) — в `server/tests/auth_flow.rs` через живой сервер.
 
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::constants::SESSION_TOKEN_LEN;
 
-/// Ошибка подсистемы аутентификации.
+/// Ошибка подсистемы безопасности.
 #[derive(Debug, thiserror::Error)]
-pub enum AuthError {
+pub enum SecurityError {
     #[error("failed to hash password")]
     HashFailed,
 }
@@ -31,14 +33,14 @@ fn argon2() -> argon2::Argon2<'static> {
 const SALT_LEN: usize = 16;
 
 /// Посчитать хэш пароля в формате PHC (хранится в БД как строка).
-pub fn hash_password(password: &str) -> Result<String, AuthError> {
+pub fn hash_password(password: &str) -> Result<String, SecurityError> {
     use argon2::password_hash::{PasswordHasher, SaltString};
     let mut salt_bytes = [0u8; SALT_LEN];
     rand::rng().fill_bytes(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes).map_err(|_| AuthError::HashFailed)?;
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|_| SecurityError::HashFailed)?;
     let hash = argon2()
         .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| AuthError::HashFailed)?;
+        .map_err(|_| SecurityError::HashFailed)?;
     Ok(hash.to_string())
 }
 

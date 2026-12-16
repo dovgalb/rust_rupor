@@ -23,9 +23,10 @@ async fn create_join_leave_flow() {
     let (mut anna, anna_id) = WsClient::register(&server.url, "anna", "secret123").await;
 
     // Создание комнаты: создатель сразу входит.
-    ivan
-        .send(&ClientMessage::CreateRoom { name: "lobby".into() })
-        .await;
+    ivan.send(&ClientMessage::CreateRoom {
+        name: "lobby".into(),
+    })
+    .await;
     let code = match ivan.recv_server().await {
         ServerMessage::RoomState { room, members } => {
             assert_eq!(room.name, "lobby");
@@ -37,10 +38,7 @@ async fn create_join_leave_flow() {
     assert_eq!(code.len(), 6);
 
     // Вход по коду: вошедший получает состояние, создатель — peer_joined.
-    anna
-        .send(&ClientMessage::JoinRoom {
-            code: code.clone(),
-        })
+    anna.send(&ClientMessage::JoinRoom { code: code.clone() })
         .await;
     match anna.recv_server().await {
         ServerMessage::RoomState { room, members } => {
@@ -64,9 +62,7 @@ async fn create_join_leave_flow() {
     }
 
     // Комната живёт: можно войти снова по тому же коду.
-    anna
-        .send(&ClientMessage::JoinRoom { code })
-        .await;
+    anna.send(&ClientMessage::JoinRoom { code }).await;
     match anna.recv_server().await {
         ServerMessage::RoomState { members, .. } => assert_eq!(members.len(), 2),
         other => panic!("expected room_state, got {other:?}"),
@@ -92,7 +88,9 @@ async fn room_limit_is_eight() {
     let (mut owner, _) = WsClient::register(&server.url, "owner", "secret123").await;
 
     owner
-        .send(&ClientMessage::CreateRoom { name: "small".into() })
+        .send(&ClientMessage::CreateRoom {
+            name: "small".into(),
+        })
         .await;
     let code = match owner.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
@@ -120,9 +118,7 @@ async fn room_limit_is_eight() {
 
     // Восьмой гость — комната полна.
     let (mut extra, _) = WsClient::register(&server.url, "extra", "secret123").await;
-    extra
-        .send(&ClientMessage::JoinRoom { code })
-        .await;
+    extra.send(&ClientMessage::JoinRoom { code }).await;
     extra.recv_error(ErrorCode::RoomFull).await;
 }
 
@@ -132,16 +128,15 @@ async fn second_socket_kicks_first_and_leaves_room() {
     let (mut ivan, _) = WsClient::register(&server.url, "ivan", "secret123").await;
     let (mut anna, anna_id) = WsClient::register(&server.url, "anna", "secret123").await;
 
-    ivan
-        .send(&ClientMessage::CreateRoom { name: "kick".into() })
-        .await;
+    ivan.send(&ClientMessage::CreateRoom {
+        name: "kick".into(),
+    })
+    .await;
     let code = match ivan.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
         other => panic!("expected room_state, got {other:?}"),
     };
-    anna
-        .send(&ClientMessage::JoinRoom { code })
-        .await;
+    anna.send(&ClientMessage::JoinRoom { code }).await;
     let _ = anna.recv_server().await; // room_state
     let _ = ivan.recv_server().await; // peer_joined
 
@@ -177,18 +172,17 @@ async fn disconnect_removes_peer_from_room() {
     let (mut ivan, _) = WsClient::register(&server.url, "ivan", "secret123").await;
     let (anna, _) = WsClient::register(&server.url, "anna", "secret123").await;
 
-    ivan
-        .send(&ClientMessage::CreateRoom { name: "drop".into() })
-        .await;
+    ivan.send(&ClientMessage::CreateRoom {
+        name: "drop".into(),
+    })
+    .await;
     let code = match ivan.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
         other => panic!("expected room_state, got {other:?}"),
     };
 
     let mut anna = anna;
-    anna
-        .send(&ClientMessage::JoinRoom { code })
-        .await;
+    anna.send(&ClientMessage::JoinRoom { code }).await;
     let _ = anna.recv_server().await; // room_state
     let _ = ivan.recv_server().await; // peer_joined
 
@@ -208,31 +202,32 @@ async fn join_other_room_atomically_leaves_current() {
     let (mut anna, _) = WsClient::register(&server.url, "anna", "secret123").await;
     let (mut petr, _) = WsClient::register(&server.url, "petr", "secret123").await;
 
-    ivan
-        .send(&ClientMessage::CreateRoom { name: "first".into() })
-        .await;
+    ivan.send(&ClientMessage::CreateRoom {
+        name: "first".into(),
+    })
+    .await;
     let code1 = match ivan.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
         other => panic!("expected room_state, got {other:?}"),
     };
-    petr
-        .send(&ClientMessage::CreateRoom { name: "second".into() })
-        .await;
+    petr.send(&ClientMessage::CreateRoom {
+        name: "second".into(),
+    })
+    .await;
     let code2 = match petr.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
         other => panic!("expected room_state, got {other:?}"),
     };
 
-    anna
-        .send(&ClientMessage::JoinRoom { code: code1 })
-        .await;
+    anna.send(&ClientMessage::JoinRoom { code: code1 }).await;
     let _ = anna.recv_server().await; // room_state
     let _ = ivan.recv_server().await; // peer_joined(anna)
 
     // Иван переходит во вторую комнату.
-    ivan
-        .send(&ClientMessage::JoinRoom { code: code2.clone() })
-        .await;
+    ivan.send(&ClientMessage::JoinRoom {
+        code: code2.clone(),
+    })
+    .await;
     match ivan.recv_server().await {
         ServerMessage::RoomState { room, .. } => assert_eq!(room.code, code2),
         other => panic!("expected room_state, got {other:?}"),
@@ -255,16 +250,15 @@ async fn mute_is_broadcast_to_room() {
     let (mut ivan, _) = WsClient::register(&server.url, "ivan", "secret123").await;
     let (mut anna, _) = WsClient::register(&server.url, "anna", "secret123").await;
 
-    ivan
-        .send(&ClientMessage::CreateRoom { name: "mute".into() })
-        .await;
+    ivan.send(&ClientMessage::CreateRoom {
+        name: "mute".into(),
+    })
+    .await;
     let code = match ivan.recv_server().await {
         ServerMessage::RoomState { room, .. } => room.code,
         other => panic!("expected room_state, got {other:?}"),
     };
-    anna
-        .send(&ClientMessage::JoinRoom { code })
-        .await;
+    anna.send(&ClientMessage::JoinRoom { code }).await;
     let _ = anna.recv_server().await;
     let _ = ivan.recv_server().await;
 

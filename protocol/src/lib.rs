@@ -177,27 +177,27 @@ mod tests {
     fn validate_username_boundaries() {
         assert_eq!(validate_username("abc"), Ok(()));
         assert_eq!(validate_username("  ab  "), Err(ErrorCode::InvalidUsername));
-        assert_eq!(
-            validate_username(&"a".repeat(USERNAME_MAX_LEN)),
-            Ok(())
-        );
+        assert_eq!(validate_username(&"a".repeat(USERNAME_MAX_LEN)), Ok(()));
         assert_eq!(
             validate_username(&"a".repeat(USERNAME_MAX_LEN + 1)),
             Err(ErrorCode::InvalidUsername)
         );
-        assert_eq!(validate_username("has\nnewline"), Err(ErrorCode::InvalidUsername));
+        assert_eq!(
+            validate_username("has\nnewline"),
+            Err(ErrorCode::InvalidUsername)
+        );
         // Управляющие символы не считаются в длину, но запрещены.
-        assert_eq!(validate_username("ab\u{0}cd"), Err(ErrorCode::InvalidUsername));
+        assert_eq!(
+            validate_username("ab\u{0}cd"),
+            Err(ErrorCode::InvalidUsername)
+        );
     }
 
     #[test]
     fn validate_room_name_boundaries() {
         assert_eq!(validate_room_name("Комната"), Ok(()));
         assert_eq!(validate_room_name("   "), Err(ErrorCode::InvalidRoomName));
-        assert_eq!(
-            validate_room_name(&"я".repeat(ROOM_NAME_MAX_LEN)),
-            Ok(())
-        );
+        assert_eq!(validate_room_name(&"я".repeat(ROOM_NAME_MAX_LEN)), Ok(()));
         assert_eq!(
             validate_room_name(&"я".repeat(ROOM_NAME_MAX_LEN + 1)),
             Err(ErrorCode::InvalidRoomName)
@@ -243,8 +243,12 @@ mod tests {
             version: PROTOCOL_VERSION,
         });
         roundtrip_client(&ClientMessage::Logout {});
-        roundtrip_client(&ClientMessage::CreateRoom { name: "lobby".into() });
-        roundtrip_client(&ClientMessage::JoinRoom { code: "ABC123".into() });
+        roundtrip_client(&ClientMessage::CreateRoom {
+            name: "lobby".into(),
+        });
+        roundtrip_client(&ClientMessage::JoinRoom {
+            code: "ABC123".into(),
+        });
         roundtrip_client(&ClientMessage::LeaveRoom {});
         roundtrip_client(&ClientMessage::Mute { muted: true });
         roundtrip_client(&ClientMessage::Mute { muted: false });
@@ -262,7 +266,9 @@ mod tests {
             user_id: 7,
             username: "ivan".into(),
         });
-        roundtrip_server(&ServerMessage::Error { code: ErrorCode::RoomFull });
+        roundtrip_server(&ServerMessage::Error {
+            code: ErrorCode::RoomFull,
+        });
         roundtrip_server(&ServerMessage::RoomState {
             room: RoomInfo {
                 code: "ABC123".into(),

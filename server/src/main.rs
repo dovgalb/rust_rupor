@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use server::config::Config;
-use server::db::Db;
-use server::rooms::Hub;
-use server::AppState;
+use server::di::ServerContainer;
 
 #[tokio::main]
 async fn main() {
@@ -15,13 +13,10 @@ async fn main() {
         .init();
 
     let config = Config::from_env().expect("invalid configuration");
-    let db = Db::connect(&config.db_path)
+    // Единая точка сборки: подключение к БД, миграции и wiring слоёв.
+    let container = ServerContainer::connect(&config.db_path)
         .await
         .expect("failed to connect to the database");
-    let state = Arc::new(AppState {
-        db,
-        hub: Hub::new(),
-    });
 
-    server::serve(state, config.bind_addr).await;
+    server::serve(Arc::new(container), config.bind_addr).await;
 }

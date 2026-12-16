@@ -1,0 +1,25 @@
+[package]
+name = "rast_rupor_client"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rast_rupor_client"
+path = "src/main.rs"
+
+[dependencies]
+protocol = { path = "../protocol" }
+eframe = "0.38"
+tokio = { workspace = true }
+tokio-tungstenite = "0.29"
+futures-util = { workspace = true }
+cpal = "0.18"
+opus = "0.4"
+rtrb = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

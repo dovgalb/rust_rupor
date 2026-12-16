@@ -1,0 +1,30 @@
+[package]
+name = "rast_rupor_server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rast_rupor_server"
+path = "src/main.rs"
+
+[dependencies]
+protocol = { path = "../protocol" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+argon2 = "0.5"
+rand = "0.9"
+sha2 = "0.10"
+futures-util = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

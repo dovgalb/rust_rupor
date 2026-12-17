@@ -111,7 +111,11 @@ mod tests {
                 repaint,
             )),
             transport: crate::infrastructure::transport::ws_transport_factory(),
-            audio: Arc::new(crate::apps::audio::CpalAudioController::new()),
+            // Аудиоконтроллер в этих тестах не используется (обработчики
+            // ready/error к звуку не обращаются): конструктор железа не трогает.
+            audio: Arc::new(crate::apps::audio::CpalAudioController::new(Arc::new(
+                crate::apps::audio::backend::CpalBackend,
+            ))),
         }
     }
 

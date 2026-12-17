@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use protocol::{ClientMessage, ServerMessage};
 
-use client::apps::audio::{AudioController, AudioError};
+use client::apps::audio::{AudioController, AudioError, AudioService, NullAudioService};
 use client::di::ClientContainer;
 use client::infrastructure::clock::Clock;
 use client::infrastructure::state::{ClientSnapshot, RepaintHook, UiCommand};
@@ -347,8 +347,10 @@ impl Harness {
         // трейтами, тест — за конкретными типами.
         let clock_boxed: Arc<dyn Clock> = clock.clone();
         let audio_boxed: Arc<dyn AudioController> = audio.clone();
+        // Сервис звука сценарным тестам не нужен: нулевой объект.
+        let service: Arc<dyn AudioService> = Arc::new(NullAudioService);
         let container =
-            ClientContainer::with_dependencies(repaint, clock_boxed, factory, audio_boxed);
+            ClientContainer::with_dependencies(repaint, clock_boxed, factory, audio_boxed, service);
         Self {
             container,
             transport,

@@ -117,6 +117,13 @@ impl TestServer {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// Путь файла БД: снимок для «перезапуска» (копия файла после
+    /// checkpoint WAL). В отдельных бинарях не используется.
+    #[allow(dead_code)]
+    pub fn db_file(&self) -> &std::path::Path {
+        &self.db_path
+    }
 }
 
 impl Drop for TestServer {

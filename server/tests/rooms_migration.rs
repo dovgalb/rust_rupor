@@ -276,3 +276,95 @@ async fn migration_without_rooms_is_noop() {
         .expect("count");
     assert_eq!(channels.0, 0, "без комнат каналы не создаются");
 }
+
+/// Количество строк в таблице (имя таблицы задаёт тест, не пользователь).
+async fn count(pool: &sqlx::sqlite::SqlitePool, table: &str) -> i64 {
+    let (count,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {table}"))
+        .fetch_one(pool)
+        .await
+        .expect("count");
+    count
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rerun_after_migration_duplicates_nothing() {
+    // Матрица этапа 11: «повторный запуск ничего не дублирует».
+    // Миграции уже применены (журнал `_sqlx_migrations`), таблицы
+    // `rooms` больше нет — повторный запуск не создаёт ни сообществ,
+    // ни членств, ни каналов; вход и список комнат работают.
+    // Тег «rerun» отделает файл от сценария «std» (параллельные тесты).
+    let db_path = legacy_db_path_with_rooms(
+        "rerun",
+        &[
+            (1, "Гостиная", 1),
+            (2, "Лобби", 1),
+            (3, "Гостиная", 1),
+            (4, "Гостиная", 2),
+        ],
+    )
+    .await;
+
+    let (guilds, memberships, channels);
+    let snapshot = std::env::temp_dir().join(format!(
+        "rast_rupor_rooms_rerun_{}_rerun.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&snapshot);
+    let _ = std::fs::remove_file(format!("{}-wal", snapshot.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", snapshot.display()));
+    {
+        let server =
+            TestServer::start_at(db_path.clone(), server::di::SessionSettings::default()).await;
+        // Снимок файла после сброса WAL в основной файл — до остановки
+        // сервера (его Drop удаляет исходный файл).
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(server.pool())
+            .await;
+        guilds = count(server.pool(), "guilds").await;
+        memberships = count(server.pool(), "guild_memberships").await;
+        channels = count(server.pool(), "channels").await;
+        assert_eq!(
+            (guilds, memberships, channels),
+            (2, 2, 6),
+            "состояние после первого переноса"
+        );
+        std::fs::copy(&db_path, &snapshot).expect("copy db");
+    } // сервер остановлен, его файл БД удалён
+
+    // Второй запуск поверх снимка: миграции — no-op.
+    let server2 =
+        TestServer::start_at(snapshot.clone(), server::di::SessionSettings::default()).await;
+
+    assert_eq!(
+        count(server2.pool(), "guilds").await,
+        guilds,
+        "сообщества не задублированы"
+    );
+    assert_eq!(
+        count(server2.pool(), "guild_memberships").await,
+        memberships,
+        "членства не задублированы"
+    );
+    assert_eq!(
+        count(server2.pool(), "channels").await,
+        channels,
+        "каналы не задублированы"
+    );
+
+    // Вход работает, владелец находит свои комнаты.
+    let (mut ivan, ivan_id) = WsClient::login(&server2.url, "ivan", "secret123").await;
+    assert_eq!(ivan_id, 1);
+    ivan.send(&protocol::ClientMessage::ListChannels { guild_id: 1 })
+        .await;
+    match ivan.recv_server().await {
+        protocol::ServerMessage::ChannelList { channels, .. } => {
+            let names: Vec<String> = channels.iter().map(|c| c.name.clone()).collect();
+            assert_eq!(names, vec!["общий", "Гостиная", "Лобби", "Гостиная 2"]);
+        }
+        other => panic!("expected channel_list, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_file(&snapshot);
+    let _ = std::fs::remove_file(format!("{}-wal", snapshot.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", snapshot.display()));
+}

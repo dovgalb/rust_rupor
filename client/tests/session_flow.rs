@@ -54,14 +54,20 @@ fn connect_command_sends_login_then_register_for_registration() {
             .any(|m| matches!(m, ClientMessage::Login { username, .. } if username == "anya"))
     });
 
-    // Команда Connect внутри живой сессии игнорируется: новый вход
-    // возможен только после завершения сессии (обрыв соединения).
+    // Команда Connect внутри живой сессии игнорируется: сессия
+    // отвечает «Уже подключено», новая сессия не создаётся. Ждём этот
+    // ответ до обрыва соединения: иначе команда может быть принята
+    // внешним циклом уже после завершения сессии и вместо игнора
+    // создать новую сессию, сбросив статус до «Соединение потеряно».
     harness.commands(UiCommand::Connect {
         server: "ws://test.local/ws".into(),
         username: "boris".into(),
         password: "password123".into(),
         register: true,
     });
+    harness.wait(|h| h.snapshot().status == "Уже подключено");
+
+    // Обрыв соединения завершает живую сессию.
     harness.close_connection();
     harness.wait(|h| h.snapshot().status == "Соединение потеряно");
 

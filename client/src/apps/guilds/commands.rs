@@ -6,6 +6,7 @@
 use protocol::ClientMessage;
 
 use crate::apps::auth::session::SessionDeps;
+use crate::apps::chat::handlers::commands as chat_commands;
 use crate::infrastructure::session::NetSession;
 
 /// Запросить список своих серверов.
@@ -45,6 +46,10 @@ pub async fn select_guild(session: &mut NetSession, deps: &SessionDeps, guild_id
         })
     });
 
+    // Открытая комната прежнего сервера: чат этой комнаты закрывается
+    // (подписка освобождается, данные очищаются).
+    let previous_channel = deps.state.read(|st| st.selected_channel);
+
     deps.state.update(|st| {
         st.selected_guild = guild_id;
         st.guild_members.clear();
@@ -53,7 +58,13 @@ pub async fn select_guild(session: &mut NetSession, deps: &SessionDeps, guild_id
         // Комнаты и открытая комната привязаны к выбранному серверу.
         st.channels.clear();
         st.selected_channel = None;
+        // Чат открытой комнаты привязан к тому же серверу.
+        st.chat.reset_channel(None);
     });
+
+    if let Some(channel_id) = previous_channel {
+        chat_commands::unsubscribe_channel(session, channel_id).await;
+    }
 
     let Some(guild_id) = guild_id else {
         return; // выбор снят: данные не запрашиваем

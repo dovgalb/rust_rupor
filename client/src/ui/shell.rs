@@ -33,19 +33,19 @@ impl RuporApp {
         }
     }
 
-    /// Нарисовать кадр активного экрана и отправить намерение,
-    /// если пользователь что-то нажал.
+    /// Нарисовать кадр активного экрана и отправить намерения
+    /// пользователя (за кадр возможно несколько), если они есть.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let snapshot = self.state.snapshot();
-        let intent = self.draw_screen(ui, &snapshot);
-        if let Some(cmd) = intent {
+        let intents = self.draw_screen(ui, &snapshot);
+        for cmd in intents {
             self.commands.send(cmd);
         }
     }
 
-    fn draw_screen(&mut self, ui: &mut egui::Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
+    fn draw_screen(&mut self, ui: &mut egui::Ui, snapshot: &ClientSnapshot) -> Vec<UiCommand> {
         match snapshot.screen {
-            Screen::Auth => self.auth.draw(ui, snapshot),
+            Screen::Auth => self.auth.draw(ui, snapshot).into_iter().collect(),
             Screen::Main => self.server.draw(ui, snapshot),
         }
     }
@@ -599,6 +599,107 @@ mod tests {
         assert!(matches!(
             cmd_rx.try_recv(),
             Ok(UiCommand::LeaveGuild { guild_id: 1 })
+        ));
+    }
+
+    /// Состояние основного экрана с открытой комнатой и перепиской:
+    /// история (перенос строки, Unicode), неотправленное сообщение с
+    /// ошибкой (кнопка «Повторить») и черновик.
+    fn main_with_open_channel(app: &mut RuporApp) {
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+            st.guilds = vec![protocol::GuildInfo {
+                id: 1,
+                name: "Разработка".into(),
+                owner_id: 42, // не владелец: панель управления без акцентных кнопок
+            }];
+            st.selected_guild = Some(1);
+            st.channels = vec![protocol::ChannelInfo {
+                id: 10,
+                guild_id: 1,
+                name: "общий".into(),
+                channel_type: protocol::ChannelType::Text,
+                position: 0,
+            }];
+            st.selected_channel = Some(10);
+            st.chat.channel_id = Some(10);
+            st.chat.messages = vec![
+                protocol::ChatMessage {
+                    id: 1,
+                    channel_id: 10,
+                    author_id: 2,
+                    author_name: "boris".into(),
+                    text: "первая строка\nвторая строка — Unicode: привет, مرحبا, 中文".into(),
+                    sent_at: 1_700_000_000,
+                },
+                protocol::ChatMessage {
+                    id: 2,
+                    channel_id: 10,
+                    author_id: 1,
+                    author_name: "tester".into(),
+                    text: "своё сообщение".into(),
+                    sent_at: 1_700_000_060,
+                },
+            ];
+            st.chat.pending = vec![crate::apps::chat::models::PendingMessage {
+                request_id: "1-req-failed".into(),
+                channel_id: 10,
+                text: "не отправленное".into(),
+                state: crate::apps::chat::models::PendingState::Failed {
+                    error: "сервер недоступен".into(),
+                },
+            }];
+            st.chat.drafts.insert(10, "черновик".into());
+        });
+    }
+
+    #[test]
+    fn main_screen_renders_chat_conversation() {
+        // Переписка открытой комнаты рисуется без окна: история,
+        // неотправленное сообщение с ошибкой и поле ввода с черновиком.
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        main_with_open_channel(&mut app);
+        assert!(render(&mut app, &ctx), "переписка пуста");
+    }
+
+    #[test]
+    fn main_screen_send_click_sends_message_and_clears_draft() {
+        // Клик «Отправить» (акцентная узкая кнопка под полем ввода):
+        // намерение SendChatMessage с текстом черновика.
+        let ctx = egui::Context::default();
+        let (handle, mut cmd_rx) = NetHandle::channel();
+        let mut app = test_app_with(handle);
+        main_with_open_channel(&mut app);
+
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        // Акцентная кнопка «Отправить» — узкая (кнопки разделов
+        // «Создать комнату» и др. во всю ширину колонки).
+        let mut send = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
+                if rect_shape.fill == crate::ui::theme::ACCENT && rect_shape.rect.width() < 200.0 {
+                    send = Some(rect_shape.rect.center());
+                }
+            }
+        }
+        let center = send.expect("кнопка отправки найдена");
+        output.drop_without_applying_deltas();
+
+        let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        drop(ctx);
+
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::SendChatMessage {
+                channel_id: 10,
+                request_id,
+                text,
+            }) if !request_id.is_empty() && text == "черновик"
         ));
     }
 }

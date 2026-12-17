@@ -1,9 +1,14 @@
 //! События приложения каналов: состояние старой комнаты и движения
 //! её участников, комнаты серверов-сообществ (этап 05).
+//!
+//! События списка и удаления комнат могут сменить открытую комнату
+//! (соседняя вместо удалённой): выбор чата перестраивается приложением
+//! чата (отписка от прежней комнаты, подписка и история новой).
 
 use protocol::{ChannelInfo, ChannelType, RoomInfo, RoomMember};
 
 use crate::apps::auth::session::SessionDeps;
+use crate::apps::chat::handlers::commands as chat_commands;
 use crate::infrastructure::session::NetSession;
 use crate::infrastructure::state::ActiveRoom;
 
@@ -79,13 +84,22 @@ pub fn on_peer_muted(deps: &SessionDeps, user_id: u64, muted: bool) {
 
 /// Список комнат выбранного сервера: заменить состав (полное
 /// обновление). Если открытая комната исчезла из списка — выбрать
-/// соседнюю или показать пустое состояние. События чужого сервера
+/// соседнюю или показать пустое состояние; смена открытой комнаты
+/// перестраивает чат (подписка, история). События чужого сервера
 /// игнорируются: данные не смешиваются.
-pub fn on_channel_list(deps: &SessionDeps, guild_id: u64, channels: Vec<ChannelInfo>) {
+pub async fn on_channel_list(
+    session: &mut NetSession,
+    deps: &SessionDeps,
+    guild_id: u64,
+    channels: Vec<ChannelInfo>,
+) {
+    let mut previous = None;
+    let mut current = None;
     deps.state.update(|st| {
         if st.selected_guild != Some(guild_id) {
             return;
         }
+        previous = st.selected_channel;
         // Позиция исчезнувшей открытой комнаты (до замены списка).
         let removed_position = st
             .selected_channel
@@ -99,7 +113,13 @@ pub fn on_channel_list(deps: &SessionDeps, guild_id: u64, channels: Vec<ChannelI
         {
             st.selected_channel = replacement_channel(&st.channels, removed_position);
         }
+        current = st.selected_channel;
     });
+    // Список обновлён без смены выбора: чат не трогаем (подписка
+    // живёт, данные сохранены).
+    if previous != current {
+        chat_commands::resubscribe_on_selection_change(session, deps, previous, current).await;
+    }
 }
 
 /// Комната создана: добавить в список выбранного сервера (дубликат
@@ -129,12 +149,21 @@ pub fn on_channel_renamed(deps: &SessionDeps, guild_id: u64, channel_id: u64, na
 }
 
 /// Комната удалена: убрать из списка. Если удалена открытая текстовая
-/// комната — выбрать доступную соседнюю или показать пустое состояние.
-pub fn on_channel_deleted(deps: &SessionDeps, guild_id: u64, channel_id: u64) {
+/// комната — выбрать доступную соседнюю или показать пустое состояние;
+/// смена открытой комнаты перестраивает чат (подписка, история).
+pub async fn on_channel_deleted(
+    session: &mut NetSession,
+    deps: &SessionDeps,
+    guild_id: u64,
+    channel_id: u64,
+) {
+    let mut previous = None;
+    let mut current = None;
     deps.state.update(|st| {
         if st.selected_guild != Some(guild_id) {
             return;
         }
+        previous = st.selected_channel;
         let removed_position = st
             .channels
             .iter()
@@ -144,7 +173,11 @@ pub fn on_channel_deleted(deps: &SessionDeps, guild_id: u64, channel_id: u64) {
         if st.selected_channel == Some(channel_id) {
             st.selected_channel = replacement_channel(&st.channels, removed_position);
         }
+        current = st.selected_channel;
     });
+    if previous != current {
+        chat_commands::resubscribe_on_selection_change(session, deps, previous, current).await;
+    }
 }
 
 /// Порядок списка комнат: «позиция, затем id» — как на сервере.

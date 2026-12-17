@@ -85,16 +85,19 @@ fn push_default_channels(harness: &Harness) {
 }
 
 #[test]
-fn select_guild_requests_channels_and_open_is_state_only() {
+fn select_guild_requests_channels_and_open_subscribes_chat() {
     let harness = harness_with_selected_guild();
     push_default_channels(&harness);
 
-    // Открытие текстовой комнаты — операция только состояния:
-    // сообщение серверу не уходит (подписка появится на этапе 06).
+    // Открытие текстовой комнаты: состояние (открытая комната) и чат
+    // (подписка на комнату; история запрашивается после подтверждения
+    // подписки — см. chat_flow).
     harness.commands(UiCommand::SelectChannel {
         channel_id: Some(10),
     });
     harness.wait(|h| h.snapshot().selected_channel == Some(10));
+    harness.wait(|h| h.snapshot().chat.channel_id == Some(10));
+    harness.wait(|h| h.sent_contains(&ClientMessage::SubscribeChannel { channel_id: 10 }));
 
     // Голосовую комнату открыть нельзя: звонком она станет на этапе 08.
     harness.commands(UiCommand::SelectChannel {
@@ -102,9 +105,12 @@ fn select_guild_requests_channels_and_open_is_state_only() {
     });
     harness.wait(|h| h.snapshot().selected_channel == Some(10));
 
-    // Повторный клик снимает выбор: пустое состояние центра.
+    // Повторный клик снимает выбор: пустое состояние центра, чат
+    // закрыт (отписка от комнаты).
     harness.commands(UiCommand::SelectChannel { channel_id: None });
     harness.wait(|h| h.snapshot().selected_channel.is_none());
+    harness.wait(|h| h.sent_contains(&ClientMessage::UnsubscribeChannel { channel_id: 10 }));
+    harness.wait(|h| h.snapshot().chat.channel_id.is_none());
 }
 
 #[test]

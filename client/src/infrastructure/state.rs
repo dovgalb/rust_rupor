@@ -14,6 +14,8 @@ use protocol::{
 };
 use serde::Serialize;
 
+use crate::apps::chat::models::ChatState;
+
 use super::clock::Clock;
 
 /// Хук перерисовки UI: сетевой поток просит окно перерисоваться
@@ -98,6 +100,23 @@ pub enum UiCommand {
     DeleteChannel {
         channel_id: u64,
     },
+    /// Отправить сообщение в открытую комнату или повторить
+    /// неудавшуюся отправку: `request_id` — ключ идемпотентности
+    /// (повтор использует тот же ключ и текст).
+    SendChatMessage {
+        channel_id: u64,
+        request_id: String,
+        text: String,
+    },
+    /// Черновик комнаты обновлён вводом пользователя: текст
+    /// сохраняется в состоянии (отдельно для каждой комнаты).
+    UpdateDraft {
+        channel_id: u64,
+        text: String,
+    },
+    /// Догрузить старую страницу истории открытой комнаты
+    /// (прокрутка вверх или кнопка «Загрузить старше»).
+    LoadOlderMessages,
     Logout,
 }
 
@@ -155,6 +174,10 @@ pub struct AppState {
     /// показывается в центре экрана. Голосовые комнаты звонком не
     /// открывают до этапа 08.
     pub selected_channel: Option<u64>,
+    /// Состояние чата открытой комнаты: история, неотправленные
+    /// сообщения, черновики. Привязано к аккаунту: при выходе
+    /// очищается полностью.
+    pub chat: ChatState,
     /// Статусная строка для пользователя.
     pub status: String,
     /// Последняя ошибка сервера (человекочитаемо).
@@ -177,15 +200,17 @@ impl AppState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum Screen {
+    #[default]
     Auth,
     Main,
 }
 
 /// Снимок состояния для отрисовки кадра: без пароля и токена.
-/// Serialize — только для тестов и отладки.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Serialize — только для тестов и отладки. Default — пустой снимок
+/// (тесты представления собирают состояние по полям).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct ClientSnapshot {
     pub screen: Screen,
     pub connected: bool,
@@ -215,6 +240,9 @@ pub struct ClientSnapshot {
     pub channels: Vec<ChannelInfo>,
     /// Открытая текстовая комната выбранного сервера.
     pub selected_channel: Option<u64>,
+    /// Состояние чата открытой комнаты: история, неотправленные
+    /// сообщения, черновики каналов.
+    pub chat: ChatState,
     pub status: String,
     pub error: Option<String>,
     /// Участников, которые говорят прямо сейчас (окно подсветки).
@@ -293,6 +321,7 @@ impl StateStore {
             selected_guild_is_owner,
             channels: st.channels.clone(),
             selected_channel: st.selected_channel,
+            chat: st.chat.clone(),
             status: st.status.clone(),
             error: st.error.clone(),
             speaking: st

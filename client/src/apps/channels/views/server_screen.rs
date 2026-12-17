@@ -7,13 +7,14 @@
 //!
 //! Активное голосовое подключение (старая комната, до этапа 08) и
 //! раздел комнат по коду — части основного экрана: переключение
-//! навигации звонок не завершает. Фиктивные сообщения и «успешный
-//! звонок» не показываются: чат появится на этапе 06, голос по
-//! комнатам сообществ — на этапе 08.
+//! навигации звонок не завершает. Открытая текстовая комната —
+//! экран переписки приложения чата; голос по комнатам сообществ —
+//! на этапе 08.
 
 use eframe::egui::{self, Layout, RichText, Ui};
 use protocol::{ChannelInfo, ChannelType};
 
+use crate::apps::chat::views::ChatScreen;
 use crate::infrastructure::state::{ClientSnapshot, UiCommand};
 use crate::ui::theme;
 use crate::ui::widgets::{
@@ -45,6 +46,8 @@ pub struct ServerScreen {
     renaming: Option<(u64, String)>,
     /// Комната, ожидающая подтверждения удаления (владелец): id.
     confirm_delete: Option<u64>,
+    /// Экран переписки открытой комнаты (история, отправка, черновики).
+    chat: ChatScreen,
     /// Список участников раскрыт (широкое окно).
     pub(crate) members_open: bool,
     /// Узкое окно: панели каналов и участников свёрнуты до кнопки.
@@ -64,6 +67,7 @@ impl ServerScreen {
             channel_type: ChannelType::Text,
             renaming: None,
             confirm_delete: None,
+            chat: ChatScreen::new(),
             members_open: true,
             narrow_channels_open: false,
             narrow_members_open: false,
@@ -83,15 +87,15 @@ impl ServerScreen {
         }
     }
 
-    /// Нарисовать экран и вернуть намерение пользователя, если оно
-    /// сформировано.
-    pub fn draw(&mut self, ui: &mut Ui, snapshot: &ClientSnapshot) -> Option<UiCommand> {
-        let mut intent = None;
+    /// Нарисовать экран и вернуть намерения пользователя, сформированные
+    /// за кадр (за один кадр возможно несколько: навигация и чат).
+    pub fn draw(&mut self, ui: &mut Ui, snapshot: &ClientSnapshot) -> Vec<UiCommand> {
+        let mut intents = Vec::new();
         let narrow = ui.max_rect().width() < NARROW_WIDTH;
         let (show_channels, show_members) = self.panel_visibility(narrow);
 
         egui::Panel::top("header").show(ui, |ui| {
-            self.draw_header(ui, snapshot, narrow, &mut intent);
+            self.draw_header(ui, snapshot, narrow, &mut intents);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             status_area(ui, snapshot);
@@ -100,14 +104,14 @@ impl ServerScreen {
             .resizable(false)
             .exact_size(GUILDS_PANEL_WIDTH)
             .show(ui, |ui| {
-                self.draw_guild_list(ui, snapshot, &mut intent);
+                self.draw_guild_list(ui, snapshot, &mut intents);
             });
         if show_channels {
             egui::Panel::left("channels")
                 .resizable(false)
                 .exact_size(CHANNELS_PANEL_WIDTH)
                 .show(ui, |ui| {
-                    self.draw_channels_panel(ui, snapshot, &mut intent);
+                    self.draw_channels_panel(ui, snapshot, &mut intents);
                 });
         }
         if show_members {
@@ -119,12 +123,16 @@ impl ServerScreen {
                 });
         }
 
+        // Высота центра после панелей: история чата занимает её часть
+        // (остальное резервируется под поле ввода чата).
+        let center_height = ui.available_height();
+
         // Оставшаяся область — центр экрана.
         egui::ScrollArea::vertical().show(ui, |ui| {
-            self.draw_center(ui, snapshot, &mut intent);
+            self.draw_center(ui, snapshot, center_height, &mut intents);
         });
 
-        intent
+        intents
     }
 
     /// Заголовок: пользователь, соединение, переключатели панелей, выход.
@@ -133,7 +141,7 @@ impl ServerScreen {
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
         narrow: bool,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         ui.horizontal(|ui| {
             let username = snapshot
@@ -149,13 +157,13 @@ impl ServerScreen {
                 // UI знает только флаг доступности.
                 if snapshot.can_reconnect && ui.button("Переподключиться").clicked()
                 {
-                    *intent = Some(UiCommand::Reconnect);
+                    intents.push(UiCommand::Reconnect);
                 }
             }
 
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Выйти").clicked() {
-                    *intent = Some(UiCommand::Logout);
+                    intents.push(UiCommand::Logout);
                 }
                 if narrow {
                     if ui.button("Участники").clicked() {
@@ -184,7 +192,7 @@ impl ServerScreen {
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         caption(ui, "СЕРВЕРЫ");
         if snapshot.guilds.is_empty() {
@@ -204,7 +212,7 @@ impl ServerScreen {
                 guild.name.clone()
             };
             if ui.selectable_label(selected, name).clicked() {
-                *intent = Some(UiCommand::SelectGuild {
+                intents.push(UiCommand::SelectGuild {
                     guild_id: if selected { None } else { Some(guild.id) },
                 });
             }
@@ -217,7 +225,7 @@ impl ServerScreen {
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         let Some(guild_id) = snapshot.selected_guild else {
             caption(ui, "КАНАЛЫ");
@@ -241,7 +249,7 @@ impl ServerScreen {
             .iter()
             .filter(|c| c.channel_type == ChannelType::Text)
         {
-            self.draw_channel_row(ui, snapshot, channel, is_owner, intent);
+            self.draw_channel_row(ui, snapshot, channel, is_owner, intents);
         }
 
         ui.add_space(6.0);
@@ -254,12 +262,12 @@ impl ServerScreen {
             // Голосовые комнаты звонком не открываются до этапа 08.
             ui.label(&channel.name);
             if is_owner {
-                self.draw_channel_actions(ui, channel.id, &channel.name, intent);
+                self.draw_channel_actions(ui, channel.id, &channel.name, intents);
             }
         }
 
         if is_owner {
-            self.draw_create_channel_form(ui, snapshot, guild_id, intent);
+            self.draw_create_channel_form(ui, snapshot, guild_id, intents);
         }
     }
 
@@ -270,19 +278,19 @@ impl ServerScreen {
         snapshot: &ClientSnapshot,
         channel: &ChannelInfo,
         is_owner: bool,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         let selected = snapshot.selected_channel == Some(channel.id);
         if ui
             .selectable_label(selected, format!("# {}", channel.name))
             .clicked()
         {
-            *intent = Some(UiCommand::SelectChannel {
+            intents.push(UiCommand::SelectChannel {
                 channel_id: if selected { None } else { Some(channel.id) },
             });
         }
         if is_owner {
-            self.draw_channel_actions(ui, channel.id, &channel.name, intent);
+            self.draw_channel_actions(ui, channel.id, &channel.name, intents);
         }
     }
 
@@ -293,7 +301,7 @@ impl ServerScreen {
         ui: &mut Ui,
         channel_id: u64,
         channel_name: &str,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         if self
             .renaming
@@ -320,7 +328,7 @@ impl ServerScreen {
                 self.renaming = None;
             }
             if let Some(name) = send {
-                *intent = Some(UiCommand::RenameChannel { channel_id, name });
+                intents.push(UiCommand::RenameChannel { channel_id, name });
             }
             return;
         }
@@ -334,7 +342,7 @@ impl ServerScreen {
             );
             ui.horizontal(|ui| {
                 if ui.small_button("Да, удалить").clicked() {
-                    *intent = Some(UiCommand::DeleteChannel { channel_id });
+                    intents.push(UiCommand::DeleteChannel { channel_id });
                     self.confirm_delete = None;
                 }
                 if ui.small_button("Отмена").clicked() {
@@ -360,7 +368,7 @@ impl ServerScreen {
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
         guild_id: u64,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         ui.add_space(8.0);
         caption(ui, "СОЗДАТЬ КОМНАТУ");
@@ -378,7 +386,7 @@ impl ServerScreen {
             && snapshot.connected
             && !self.channel_name.trim().is_empty()
         {
-            *intent = Some(UiCommand::CreateChannel {
+            intents.push(UiCommand::CreateChannel {
                 guild_id,
                 name: self.channel_name.clone(),
                 channel_type: self.channel_type,
@@ -410,21 +418,24 @@ impl ServerScreen {
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
-        intent: &mut Option<UiCommand>,
+        center_height: f32,
+        intents: &mut Vec<UiCommand>,
     ) {
         // Активное голосовое подключение (старая комната, до этапа 08).
         if let Some(room) = &snapshot.room {
-            self.draw_voice_card(ui, snapshot, room, intent);
+            self.draw_voice_card(ui, snapshot, room, intents);
             ui.add_space(12.0);
         }
 
         match snapshot.selected_guild {
-            None => self.draw_no_guild(ui, snapshot, intent),
-            Some(guild_id) => self.draw_guild_content(ui, snapshot, guild_id, intent),
+            None => self.draw_no_guild(ui, snapshot, intents),
+            Some(guild_id) => {
+                self.draw_guild_content(ui, snapshot, guild_id, center_height, intents);
+            }
         }
 
         ui.add_space(12.0);
-        self.draw_legacy_rooms(ui, snapshot, intent);
+        self.draw_legacy_rooms(ui, snapshot, intents);
     }
 
     /// Пустое состояние: сервер не выбран — объяснение и формы
@@ -433,7 +444,7 @@ impl ServerScreen {
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         ui.label(RichText::new("Выберите сервер слева").size(18.0).strong());
         ui.add_space(12.0);
@@ -446,7 +457,7 @@ impl ServerScreen {
                 && snapshot.connected
                 && !self.create_guild_name.trim().is_empty()
             {
-                *intent = Some(UiCommand::CreateGuild {
+                intents.push(UiCommand::CreateGuild {
                     name: self.create_guild_name.clone(),
                 });
                 self.create_guild_name.clear();
@@ -462,7 +473,7 @@ impl ServerScreen {
                 && snapshot.connected
                 && !self.join_code.trim().is_empty()
             {
-                *intent = Some(UiCommand::JoinGuild {
+                intents.push(UiCommand::JoinGuild {
                     code: self.join_code.clone(),
                 });
                 self.join_code.clear();
@@ -470,47 +481,37 @@ impl ServerScreen {
         });
     }
 
-    /// Содержимое выбранного сервера: открытая комната и управление
-    /// сервером (владелец — переименование и приглашения, участник — выход).
+    /// Содержимое выбранного сервера: открытая комната (переписка)
+    /// и управление сервером (владелец — переименование и приглашения,
+    /// участник — выход).
     fn draw_guild_content(
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
         guild_id: u64,
-        intent: &mut Option<UiCommand>,
+        center_height: f32,
+        intents: &mut Vec<UiCommand>,
     ) {
         let Some(guild) = snapshot.guilds.iter().find(|g| g.id == guild_id) else {
             return;
         };
 
-        // Открытая текстовая комната: содержимое появится на этапе 06.
-        card(ui, |ui| {
-            match snapshot
-                .selected_channel
-                .and_then(|id| snapshot.channels.iter().find(|c| c.id == id))
-            {
-                Some(channel) => {
-                    ui.label(
-                        RichText::new(format!("# {}", channel.name))
-                            .size(20.0)
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Чат появится на этапе 06: сообщения здесь не показываются")
-                            .small()
-                            .color(theme::TEXT_WEAK),
-                    );
-                }
-                None => {
-                    ui.label(
-                        RichText::new("Выберите текстовую комнату")
-                            .small()
-                            .color(theme::TEXT_WEAK),
-                    );
-                }
-            }
-        });
+        // Открытая текстовая комната: экран переписки (история,
+        // отправка, черновики — приложение чата).
+        if snapshot
+            .selected_channel
+            .is_some_and(|id| snapshot.channels.iter().any(|c| c.id == id))
+        {
+            self.chat.draw(ui, snapshot, center_height, intents);
+        } else {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("Выберите текстовую комнату")
+                        .small()
+                        .color(theme::TEXT_WEAK),
+                );
+            });
+        }
         ui.add_space(12.0);
 
         // Управление сервером.
@@ -519,10 +520,10 @@ impl ServerScreen {
             ui.label(RichText::new(&guild.name).size(18.0).strong());
             ui.add_space(8.0);
             if snapshot.selected_guild_is_owner {
-                self.draw_owner_guild_actions(ui, guild_id, snapshot, intent);
+                self.draw_owner_guild_actions(ui, guild_id, snapshot, intents);
             } else if danger_button(ui, "Покинуть сервер").clicked() && snapshot.connected
             {
-                *intent = Some(UiCommand::LeaveGuild { guild_id });
+                intents.push(UiCommand::LeaveGuild { guild_id });
             }
         });
     }
@@ -534,14 +535,14 @@ impl ServerScreen {
         ui: &mut Ui,
         guild_id: u64,
         snapshot: &ClientSnapshot,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         text_field(ui, &mut self.rename_guild_name, "новое название сервера");
         if full_width_primary_button(ui, "Переименовать").clicked()
             && snapshot.connected
             && !self.rename_guild_name.trim().is_empty()
         {
-            *intent = Some(UiCommand::RenameGuild {
+            intents.push(UiCommand::RenameGuild {
                 guild_id,
                 name: self.rename_guild_name.clone(),
             });
@@ -551,7 +552,7 @@ impl ServerScreen {
 
         if full_width_primary_button(ui, "Создать приглашение").clicked() && snapshot.connected
         {
-            *intent = Some(UiCommand::CreateInvite { guild_id });
+            intents.push(UiCommand::CreateInvite { guild_id });
         }
 
         // Код показывается один раз: пока не создано новое приглашение
@@ -577,7 +578,7 @@ impl ServerScreen {
                         invite.id, invite.expires_at
                     ));
                     if ui.small_button("Отозвать").clicked() && snapshot.connected {
-                        *intent = Some(UiCommand::RevokeInvite {
+                        intents.push(UiCommand::RevokeInvite {
                             invite_id: invite.id,
                         });
                     }
@@ -599,7 +600,7 @@ impl ServerScreen {
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
         room: &crate::infrastructure::state::ActiveRoom,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         card(ui, |ui| {
             caption(ui, "ГОЛОС (СТАРЫЕ КОМНАТЫ, ДО ЭТАПА 08)");
@@ -627,13 +628,13 @@ impl ServerScreen {
             ui.horizontal(|ui| {
                 if snapshot.muted {
                     if primary_button(ui, "Включить микрофон").clicked() {
-                        *intent = Some(UiCommand::SetMuted(false));
+                        intents.push(UiCommand::SetMuted(false));
                     }
                 } else if ui.button("Выключить микрофон").clicked() {
-                    *intent = Some(UiCommand::SetMuted(true));
+                    intents.push(UiCommand::SetMuted(true));
                 }
                 if danger_button(ui, "Покинуть комнату").clicked() {
-                    *intent = Some(UiCommand::LeaveRoom);
+                    intents.push(UiCommand::LeaveRoom);
                 }
             });
         });
@@ -645,7 +646,7 @@ impl ServerScreen {
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
-        intent: &mut Option<UiCommand>,
+        intents: &mut Vec<UiCommand>,
     ) {
         card(ui, |ui| {
             caption(ui, "КОМНАТЫ ПО КОДУ (ВХОД В ГОЛОС, ДО ЭТАПА 08)");
@@ -653,7 +654,7 @@ impl ServerScreen {
             ui.add_space(10.0);
             if full_width_primary_button(ui, "Создать комнату").clicked() && snapshot.connected
             {
-                *intent = Some(UiCommand::CreateRoom {
+                intents.push(UiCommand::CreateRoom {
                     name: self.room_name.clone(),
                 });
             }
@@ -662,7 +663,7 @@ impl ServerScreen {
             ui.add_space(10.0);
             if full_width_primary_button(ui, "Войти в комнату").clicked() && snapshot.connected
             {
-                *intent = Some(UiCommand::JoinRoom {
+                intents.push(UiCommand::JoinRoom {
                     code: self.room_code.clone(),
                 });
             }

@@ -19,6 +19,7 @@ use super::handlers as auth_handlers;
 use crate::apps::audio as audio_app;
 use crate::apps::audio::AudioController;
 use crate::apps::channels::{commands, events};
+use crate::apps::chat::handlers::{commands as chat_commands, events as chat_events};
 use crate::apps::guilds::{commands as guild_commands, events as guild_events};
 use crate::infrastructure::session::NetSession;
 use crate::infrastructure::state::{StateStore, UiCommand};
@@ -190,6 +191,9 @@ async fn run_session(
                 st.identity = None;
                 st.token = None;
                 st.status = "Вы вышли из системы".into();
+                // Чат привязан к аккаунту: история и черновики
+                // очищаются полностью.
+                st.chat.reset();
             }
             SessionEnd::Invalid => {
                 // Токен недействителен: очистка и экран входа,
@@ -197,23 +201,33 @@ async fn run_session(
                 st.identity = None;
                 st.token = None;
                 st.status = "Сессия завершена, войдите заново".into();
+                st.chat.reset();
             }
             SessionEnd::PasswordChanged => {
                 // Все сессии отозваны сменой пароля: экран входа.
                 st.identity = None;
                 st.token = None;
                 st.status = "Пароль изменён, войдите заново".into();
+                st.chat.reset();
             }
             SessionEnd::Replaced => {
                 // Вытеснение сокета: токен действителен, но соединение
                 // занято другим устройством. Возврат — явное
                 // действие («Переподключиться» на основном экране).
                 st.status = "Выполнен вход с другого устройства".into();
+                // Чат сохраняется для восстановления: незавершённые
+                // отправки доступны для повторения.
+                st.chat
+                    .on_session_interrupted("Соединение прервано, повторите отправку");
             }
             SessionEnd::Disconnect => {
                 // Обрыв: личность и токен сохранены, переподключение
                 // по токену к исходному адресу возможно.
                 st.status = "Соединение потеряно".into();
+                // Чат сохраняется для восстановления: повторный выбор
+                // комнаты догружает пропуски по курсору ID.
+                st.chat
+                    .on_session_interrupted("Соединение потеряно, повторите отправку");
             }
         }
     });
@@ -262,7 +276,16 @@ async fn on_server_message(
             guild_commands::list_guilds(session).await;
             None
         }
-        ServerMessage::Error { code, .. } => auth_handlers::on_error(code, deps),
+        ServerMessage::Error { code, request_id } => match request_id {
+            // Ошибка привязана к запросу отправки чата: сообщение
+            // помечается неудачей (повтор доступен). Глобальная
+            // ошибка не выставляется: она видна в переписке.
+            Some(request_id) => {
+                chat_events::on_chat_error(deps, code, &request_id);
+                None
+            }
+            None => auth_handlers::on_error(code, deps),
+        },
         ServerMessage::RoomState { room, members } => {
             events::on_room_state(session, room, members, deps);
             None
@@ -334,7 +357,7 @@ async fn on_server_message(
             None
         }
         ServerMessage::ChannelList { guild_id, channels } => {
-            events::on_channel_list(deps, guild_id, channels);
+            events::on_channel_list(session, deps, guild_id, channels).await;
             None
         }
         ServerMessage::ChannelCreated { channel } => {
@@ -353,16 +376,35 @@ async fn on_server_message(
             guild_id,
             channel_id,
         } => {
-            events::on_channel_deleted(deps, guild_id, channel_id);
+            events::on_channel_deleted(session, deps, guild_id, channel_id).await;
             None
         }
-        // Текстовый чат (этап 06): транспорт принимает события
-        // подписки, истории, подтверждения и рассылки; обработка и
-        // отображение — экран чата (этап 07). Сессия не прерывается.
-        ServerMessage::ChannelSubscribed { .. }
-        | ServerMessage::ChannelHistory { .. }
-        | ServerMessage::ChatMessageSent { .. }
-        | ServerMessage::ChatMessagePosted { .. } => None,
+        // События текстового чата: обработчики приложения чата.
+        // Подписка запускает загрузку истории, страница истории
+        // сливается в состояние, подтверждение и рассылка согласуют
+        // pending. Сессия не прерывается ни одним из них.
+        ServerMessage::ChannelSubscribed { channel_id, .. } => {
+            chat_events::on_channel_subscribed(session, deps, channel_id).await;
+            None
+        }
+        ServerMessage::ChannelHistory {
+            channel_id,
+            messages,
+        } => {
+            chat_events::on_channel_history(session, deps, channel_id, messages).await;
+            None
+        }
+        ServerMessage::ChatMessageSent {
+            request_id,
+            message,
+        } => {
+            chat_events::on_chat_message_sent(deps, &request_id, message);
+            None
+        }
+        ServerMessage::ChatMessagePosted { message } => {
+            chat_events::on_chat_message_posted(deps, message);
+            None
+        }
     }
 }
 
@@ -422,7 +464,7 @@ async fn handle_ui_command(
             None
         }
         UiCommand::SelectChannel { channel_id } => {
-            commands::select_channel(deps, channel_id);
+            commands::select_channel(session, deps, channel_id).await;
             None
         }
         UiCommand::CreateChannel {
@@ -439,6 +481,22 @@ async fn handle_ui_command(
         }
         UiCommand::DeleteChannel { channel_id } => {
             commands::delete_channel(session, channel_id).await;
+            None
+        }
+        UiCommand::SendChatMessage {
+            channel_id,
+            request_id,
+            text,
+        } => {
+            chat_commands::send_chat_message(session, deps, channel_id, &request_id, &text).await;
+            None
+        }
+        UiCommand::UpdateDraft { channel_id, text } => {
+            chat_commands::update_draft(deps, channel_id, text);
+            None
+        }
+        UiCommand::LoadOlderMessages => {
+            chat_commands::load_older_messages(session, deps).await;
             None
         }
         UiCommand::Logout => {

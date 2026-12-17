@@ -59,8 +59,9 @@ pub fn on_error(code: ErrorCode, deps: &SessionDeps) -> Option<SessionEnd> {
 
 /// Человекочитаемый текст кода ошибки сервера.
 /// Различает недоступность сервера (текст транспорта), ошибку версии
-/// протокола и неверные данные (этап 03, п. 1).
-fn error_text(code: ErrorCode) -> &'static str {
+/// протокола и неверные данные (этап 03, п. 1). Публична: текст кода
+/// использует и приложение чата (ошибка отправки привязана к запросу).
+pub fn error_text(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::Unauthenticated => "Сессия недействительна, войдите заново",
         ErrorCode::SessionExpired => "Срок действия сессии истёк, войдите заново",

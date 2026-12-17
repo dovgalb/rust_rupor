@@ -152,6 +152,10 @@ fn invite_code_shown_once_and_revoke_removes() {
     harness.commands(UiCommand::SelectGuild {
         guild_id: Some(GUILD_ID),
     });
+    // Ждём обработки выбора до InviteList: иначе событие может быть
+    // обработано раньше выбора, и очистка списка при выборе удалила
+    // бы уже полученные приглашения (гонка порядка команды и события).
+    harness.wait(|h| h.snapshot().selected_guild == Some(GUILD_ID));
     harness.push_server(&ServerMessage::InviteList {
         guild_id: GUILD_ID,
         invites: vec![InviteInfo {

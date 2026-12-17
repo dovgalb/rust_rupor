@@ -144,9 +144,7 @@ async fn actions_before_auth_are_rejected() {
     let server = TestServer::start().await;
 
     let mut client = WsClient::connect(&server.url).await;
-    client
-        .send(&ClientMessage::CreateRoom { name: "x".into() })
-        .await;
+    client.send(&ClientMessage::ListGuilds {}).await;
     client.recv_error(ErrorCode::Unauthenticated).await;
     client.expect_closed().await;
 }

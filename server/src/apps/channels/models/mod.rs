@@ -1,27 +1,9 @@
-//! Модели приложения каналов: записи и ошибки старых комнат
-//! (`rooms`, перенос на этапе 08) и комнаты серверов-сообществ
+//! Модели приложения каналов: комнаты серверов-сообществ
 //! (`channels`, этап 05).
 
 use protocol::ChannelType;
 
 use crate::infrastructure::db::DbError;
-
-#[derive(Debug, thiserror::Error)]
-pub enum RoomsError {
-    #[error("room name does not pass validation")]
-    InvalidRoomName,
-    #[error("storage failure: {0}")]
-    Storage(#[from] DbError),
-}
-
-/// Запись старой комнаты (таблица `rooms`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RoomRecord {
-    pub id: u64,
-    pub code: String,
-    pub name: String,
-    pub owner_id: u64,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelError {
@@ -32,7 +14,7 @@ pub enum ChannelError {
     #[error("channel not found or user is not a member of its guild")]
     ChannelNotFound,
     /// Сообщество не найдено или пользователь в него не входит
-    /// (единый код: наличие чужого сообщества не раскрывается).
+    /// (единый код: наличие чужой комнаты не раскрывается).
     #[error("guild not found or user is not a member")]
     GuildNotFound,
     #[error("action requires the guild owner")]

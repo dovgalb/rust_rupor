@@ -2,6 +2,6 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PresenceError {
-    #[error("room has reached the member limit")]
-    RoomFull,
+    #[error("voice channel has reached the member limit")]
+    VoiceChannelFull,
 }

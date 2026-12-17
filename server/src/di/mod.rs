@@ -15,9 +15,7 @@ use crate::apps::auth::{
     AuthHandler, AuthUnitOfWork, ChangePasswordService, LoginService, RegistrationService,
     SessionRepository, SessionService, UserRepository,
 };
-use crate::apps::channels::{
-    ChannelRepository, ChannelsHandler, ChannelsService, RoomRepository, RoomsHandler, RoomsService,
-};
+use crate::apps::channels::{ChannelRepository, ChannelsHandler, ChannelsService};
 use crate::apps::chat::repositories::MessageRepository;
 use crate::apps::chat::services::ChatService;
 use crate::apps::chat::uow::ChatUnitOfWork;
@@ -66,16 +64,14 @@ pub struct ServerContainer {
     pub connections: Arc<ConnectionRegistry>,
     /// Ограничение частоты неудачных попыток аутентификации по IP.
     pub rate_limit: RateLimiter,
-    /// Голосовое присутствие: комнаты, участники, mute, ретрансляция кадров.
+    /// Голосовое присутствие: каналы, участники, mute, ретрансляция кадров.
     pub voice: Arc<VoicePresence>,
     /// Реестр подписок чата: онлайн-состояние процесса. Транспорт
     /// использует его для очистки при закрытии соединения, хендлеры
-    /// чата и комнат — для рассылок и очистки при удалении комнаты.
+    /// чата и каналов — для рассылок и очистки при удалении комнаты.
     pub chat_subscriptions: Arc<ChatSubscriptions>,
     /// Хендлер первого сообщения: регистрация, вход, авторизация по токену.
     pub auth: AuthHandler,
-    /// Хендлер команд старых комнат: создание, вход, выход.
-    pub rooms: RoomsHandler,
     /// Хендлер серверов-сообществ: членства, участники, приглашения.
     pub guilds: GuildHandler,
     /// Хендлер комнат серверов-сообществ: список, создание,
@@ -115,7 +111,6 @@ impl ServerContainer {
     pub fn from_db_with(db: Db, settings: SessionSettings) -> Self {
         let users = UserRepository;
         let sessions = SessionRepository;
-        let rooms = RoomRepository;
 
         // Unit of Work общий для регистрации и смены пароля:
         // клонируется дёшево (пул и unit-репозитории внутри).
@@ -164,7 +159,7 @@ impl ServerContainer {
             guild_uow,
             clock.clone(),
         );
-        let guilds = GuildHandler::new(guild_service, Arc::clone(&connections));
+        let guilds = GuildHandler::new(guild_service, Arc::clone(&connections), Arc::clone(&voice));
 
         // Реестр подписок чата: онлайн-состояние процесса. Разделяется
         // с хендлером чата (рассылки) и хендлером комнат (очистка
@@ -179,6 +174,7 @@ impl ServerContainer {
             channels_service,
             Arc::clone(&connections),
             Arc::clone(&chat_subscriptions),
+            Arc::clone(&voice),
         );
 
         // Текстовый чат комнат: репозиторий сообщений, UoW отправки
@@ -202,11 +198,15 @@ impl ServerContainer {
             voice: voice.clone(),
             chat_subscriptions: chat_subscriptions.clone(),
             auth: AuthHandler::new(registration, login, session_service, change_password),
-            rooms: RoomsHandler::new(RoomsService::new(db, rooms), voice.clone()),
             guilds,
             channels,
             chat,
-            audio: AudioHandler::new(voice),
+            audio: AudioHandler::new(
+                db.clone(),
+                ChannelRepository,
+                MembershipRepository,
+                voice.clone(),
+            ),
             session_recheck: settings.recheck,
         }
     }

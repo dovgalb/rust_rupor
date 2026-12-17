@@ -5,9 +5,9 @@
 //! команд UI и закодированных кадров → очистка состояния. Токен живёт
 //! во внутреннем состоянии как пара с адресом сервера и в UI не
 //! попадает: переподключение возможно только по действующему токену
-//! к исходному адресу. Обработчики комнат и голоса вынесены в
-//! соответствующие приложения; здесь только маршрутизация и итоги
-//! сессии ([`SessionEnd`]).
+//! к исходному адресу. Обработчики голосового звонка и каналов
+//! вынесены в соответствующие приложения; здесь только маршрутизация
+//! и итоги сессии ([`SessionEnd`]).
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use crate::apps::channels::{commands, events};
 use crate::apps::chat::handlers::{commands as chat_commands, events as chat_events};
 use crate::apps::guilds::{commands as guild_commands, events as guild_events};
 use crate::infrastructure::session::NetSession;
-use crate::infrastructure::state::{StateStore, UiCommand};
+use crate::infrastructure::state::{ActiveCall, StateStore, UiCommand};
 use crate::infrastructure::transport::{TransportEvent, TransportFactory};
 
 /// Причина завершения сессии: определяет итоговое состояние
@@ -174,7 +174,7 @@ async fn run_session(
     deps.state.update(|st| {
         st.connected = false;
         st.connecting = false;
-        st.room = None;
+        st.call = None;
         st.speaking.clear();
         // Состояние сообществ привязано к сессии: после завершения
         // список актуализируется новым запросом при переподключении.
@@ -286,20 +286,41 @@ async fn on_server_message(
             }
             None => auth_handlers::on_error(code, deps),
         },
-        ServerMessage::RoomState { room, members } => {
-            events::on_room_state(session, room, members, deps);
+        ServerMessage::VoiceChannelState {
+            channel_id,
+            guild_id,
+            name,
+            members,
+        } => {
+            events::on_voice_channel_state(
+                session,
+                ActiveCall {
+                    channel_id,
+                    guild_id,
+                    name,
+                    members,
+                },
+                deps,
+            );
             None
         }
-        ServerMessage::PeerJoined { member } => {
-            events::on_peer_joined(deps, member);
+        ServerMessage::VoicePeerJoined { channel_id, member } => {
+            events::on_voice_peer_joined(deps, channel_id, member);
             None
         }
-        ServerMessage::PeerLeft { user_id } => {
-            events::on_peer_left(deps, user_id);
+        ServerMessage::VoicePeerLeft {
+            channel_id,
+            user_id,
+        } => {
+            events::on_voice_peer_left(deps, channel_id, user_id);
             None
         }
-        ServerMessage::PeerMuted { user_id, muted } => {
-            events::on_peer_muted(deps, user_id, muted);
+        ServerMessage::VoicePeerMuted {
+            channel_id,
+            user_id,
+            muted,
+        } => {
+            events::on_voice_peer_muted(deps, channel_id, user_id, muted);
             None
         }
         ServerMessage::PasswordChanged {} => {
@@ -415,16 +436,12 @@ async fn handle_ui_command(
     deps: &SessionDeps,
 ) -> Option<SessionEnd> {
     match cmd {
-        UiCommand::CreateRoom { name } => {
-            commands::create_room(session, name).await;
+        UiCommand::JoinVoiceChannel { channel_id } => {
+            commands::join_voice_channel(session, channel_id).await;
             None
         }
-        UiCommand::JoinRoom { code } => {
-            commands::join_room(session, code).await;
-            None
-        }
-        UiCommand::LeaveRoom => {
-            commands::leave_room(session, deps).await;
+        UiCommand::LeaveVoiceChannel => {
+            commands::leave_voice_channel(session, deps).await;
             None
         }
         UiCommand::SetMuted(muted) => {

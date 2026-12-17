@@ -1,15 +1,15 @@
-//! Основной экран сообщества (этап 05): навигация по серверу и комнатам.
+//! Основной экран сообщества (этап 05, голос — этап 08): навигация по
+//! серверу и комнатам.
 //!
 //! Раскладка: слева список серверов, рядом группы текстовых и
 //! голосовых комнат, в центре содержимое, справа сворачиваемый список
 //! участников. При узком окне (< [`NARROW_WIDTH`]) второстепенные
 //! панели свёрнуты: их открывают кнопки заголовка.
 //!
-//! Активное голосовое подключение (старая комната, до этапа 08) и
-//! раздел комнат по коду — части основного экрана: переключение
-//! навигации звонок не завершает. Открытая текстовая комната —
-//! экран переписки приложения чата; голос по комнатам сообществ —
-//! на этапе 08.
+//! Голосовой звонок — часть основного экрана: панель звонка видна из
+//! любого чата, навигация по серверу звонок не завершает. Открытая
+//! текстовая комната — экран переписки приложения чата; клик по
+//! голосовой комнате подключает голос к ней.
 
 use eframe::egui::{self, Layout, RichText, Ui};
 use protocol::{ChannelInfo, ChannelType};
@@ -31,9 +31,6 @@ const CHANNELS_PANEL_WIDTH: f32 = 160.0;
 const MEMBERS_PANEL_WIDTH: f32 = 130.0;
 
 pub struct ServerScreen {
-    /// Старые комнаты: формы создания и входа по коду.
-    room_name: String,
-    room_code: String,
     /// Серверы: формы создания и вступления по приглашению.
     create_guild_name: String,
     join_code: String,
@@ -58,8 +55,6 @@ pub struct ServerScreen {
 impl ServerScreen {
     pub fn new() -> Self {
         Self {
-            room_name: String::new(),
-            room_code: String::new(),
             create_guild_name: String::new(),
             join_code: String::new(),
             rename_guild_name: String::new(),
@@ -259,8 +254,21 @@ impl ServerScreen {
             .iter()
             .filter(|c| c.channel_type == ChannelType::Voice)
         {
-            // Голосовые комнаты звонком не открываются до этапа 08.
-            ui.label(&channel.name);
+            // Клик по голосовой комнате подключает голос к ней;
+            // повторный клик по активному каналу ничего не делает
+            // (выход — кнопка «Отключиться» на панели звонка).
+            let in_call = snapshot
+                .call
+                .as_ref()
+                .is_some_and(|call| call.channel_id == channel.id);
+            if ui.selectable_label(in_call, &channel.name).clicked()
+                && !in_call
+                && snapshot.connected
+            {
+                intents.push(UiCommand::JoinVoiceChannel {
+                    channel_id: channel.id,
+                });
+            }
             if is_owner {
                 self.draw_channel_actions(ui, channel.id, &channel.name, intents);
             }
@@ -412,8 +420,7 @@ impl ServerScreen {
         }
     }
 
-    /// Центр экрана: голосовое подключение, содержимое сервера и
-    /// старый раздел комнат по коду.
+    /// Центр экрана: панель звонка и содержимое сервера.
     fn draw_center(
         &mut self,
         ui: &mut Ui,
@@ -421,9 +428,9 @@ impl ServerScreen {
         center_height: f32,
         intents: &mut Vec<UiCommand>,
     ) {
-        // Активное голосовое подключение (старая комната, до этапа 08).
-        if let Some(room) = &snapshot.room {
-            self.draw_voice_card(ui, snapshot, room, intents);
+        // Активный голосовой звонок: панель видна из любого чата.
+        if let Some(call) = &snapshot.call {
+            self.draw_call_panel(ui, snapshot, call, intents);
             ui.add_space(12.0);
         }
 
@@ -433,9 +440,6 @@ impl ServerScreen {
                 self.draw_guild_content(ui, snapshot, guild_id, center_height, intents);
             }
         }
-
-        ui.add_space(12.0);
-        self.draw_legacy_rooms(ui, snapshot, intents);
     }
 
     /// Пустое состояние: сервер не выбран — объяснение и формы
@@ -593,20 +597,25 @@ impl ServerScreen {
         );
     }
 
-    /// Активное голосовое подключение (старая комната): состав,
-    /// mute и выход. Навигация по серверу его не завершает.
-    fn draw_voice_card(
+    /// Панель активного звонка: сервер и канал, участники с
+    /// подсветкой говорящего, mute и выход. Видна из любого чата:
+    /// навигация по серверу звонок не завершает.
+    fn draw_call_panel(
         &mut self,
         ui: &mut Ui,
         snapshot: &ClientSnapshot,
-        room: &crate::infrastructure::state::ActiveRoom,
+        call: &crate::infrastructure::state::ActiveCall,
         intents: &mut Vec<UiCommand>,
     ) {
         card(ui, |ui| {
-            caption(ui, "ГОЛОС (СТАРЫЕ КОМНАТЫ, ДО ЭТАПА 08)");
-            ui.label(RichText::new(&room.info.name).size(18.0).strong());
-            ui.add_space(6.0);
-            for member in &room.members {
+            let guild_name = snapshot
+                .guilds
+                .iter()
+                .find(|g| g.id == call.guild_id)
+                .map(|g| g.name.as_str())
+                .unwrap_or("сервер");
+            caption(ui, &format!("ЗВОНОК — {guild_name} / {}", call.name));
+            for member in &call.members {
                 let speaking = snapshot.speaking.contains(&member.user_id);
                 ui.horizontal(|ui| {
                     speaking_dot(ui, speaking);
@@ -633,40 +642,10 @@ impl ServerScreen {
                 } else if ui.button("Выключить микрофон").clicked() {
                     intents.push(UiCommand::SetMuted(true));
                 }
-                if danger_button(ui, "Покинуть комнату").clicked() {
-                    intents.push(UiCommand::LeaveRoom);
+                if danger_button(ui, "Отключиться").clicked() {
+                    intents.push(UiCommand::LeaveVoiceChannel);
                 }
             });
-        });
-    }
-
-    /// Старый раздел комнат по коду: создание и вход в голос
-    /// (перенос на сообщества — этап 08).
-    fn draw_legacy_rooms(
-        &mut self,
-        ui: &mut Ui,
-        snapshot: &ClientSnapshot,
-        intents: &mut Vec<UiCommand>,
-    ) {
-        card(ui, |ui| {
-            caption(ui, "КОМНАТЫ ПО КОДУ (ВХОД В ГОЛОС, ДО ЭТАПА 08)");
-            text_field(ui, &mut self.room_name, "название комнаты");
-            ui.add_space(10.0);
-            if full_width_primary_button(ui, "Создать комнату").clicked() && snapshot.connected
-            {
-                intents.push(UiCommand::CreateRoom {
-                    name: self.room_name.clone(),
-                });
-            }
-            ui.add_space(12.0);
-            text_field(ui, &mut self.room_code, "код из 6 символов");
-            ui.add_space(10.0);
-            if full_width_primary_button(ui, "Войти в комнату").clicked() && snapshot.connected
-            {
-                intents.push(UiCommand::JoinRoom {
-                    code: self.room_code.clone(),
-                });
-            }
         });
     }
 }

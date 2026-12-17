@@ -1,11 +1,11 @@
-//! Команды приложения каналов: команды серверов-сообществ (`channels`)
-//! и старые комнаты по коду (вход в голос сохраняется до этапа 08).
+//! Команды приложения каналов: сервера-сообщества (`channels`) и
+//! голосовой звонок в каналах сообществ (этап 08).
 //!
 //! Команды уходят серверу как есть; оптимистичная очистка состояния
-//! после выхода из старой комнаты нужна потому, что сервер на
-//! `leave_room` не отвечает. Выбор текстовой комнаты — составная
-//! команда: состояние (открытая комната) и чат (отписка от прежней
-//! комнаты, подписка и история новой — приложение чата).
+//! после выхода из голосового канала нужна потому, что сервер на
+//! `leave_voice_channel` не отвечает. Выбор текстовой комнаты —
+//! составная команда: состояние (открытая комната) и чат (отписка от
+//! прежней комнаты, подписка и история новой — приложение чата).
 
 use protocol::{ChannelType, ClientMessage};
 
@@ -82,28 +82,25 @@ pub async fn select_channel(session: &mut NetSession, deps: &SessionDeps, channe
     chat_commands::resubscribe_on_selection_change(session, deps, previous, channel_id).await;
 }
 
-/// Создать старую комнату (текущую комнату сервер покидает атомарно).
-pub async fn create_room(session: &mut NetSession, name: String) {
+/// Войти в голосовой канал сообщества. Текущий канал сервер покидает
+/// атомарно: при отказе (канал полон, нет членства, не голосовой)
+/// прежнее подключение сохраняется, состояние звонка не меняется.
+pub async fn join_voice_channel(session: &mut NetSession, channel_id: u64) {
     let _ = session
-        .send_message(&ClientMessage::CreateRoom { name })
+        .send_message(&ClientMessage::JoinVoiceChannel { channel_id })
         .await;
 }
 
-/// Войти в старую комнату по коду (текущую комнату сервер покидает атомарно).
-pub async fn join_room(session: &mut NetSession, code: String) {
+/// Покинуть голосовой канал. Сервер на leave не отвечает: чистим
+/// состояние оптимистично, звук останавливаем. Голосовой звонок
+/// независимо от выбранного сервера и открытой текстовой комнаты.
+pub async fn leave_voice_channel(session: &mut NetSession, deps: &SessionDeps) {
     let _ = session
-        .send_message(&ClientMessage::JoinRoom { code })
+        .send_message(&ClientMessage::LeaveVoiceChannel {})
         .await;
-}
-
-/// Покинуть старую комнату. Сервер на leave не отвечает: чистим
-/// состояние оптимистично, звук останавливаем. Голосовое подключение
-/// независимо от выбранного сервера и текстовой комнаты.
-pub async fn leave_room(session: &mut NetSession, deps: &SessionDeps) {
-    let _ = session.send_message(&ClientMessage::LeaveRoom {}).await;
     deps.audio.stop();
     deps.state.update(|st| {
-        st.room = None;
+        st.call = None;
         st.muted = false;
         st.speaking.clear();
     });

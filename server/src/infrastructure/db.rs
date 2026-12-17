@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
+use super::legacy_rooms;
+
 /// Таймаут ожидания блокировки записи (SQLite сериализует писателей).
 /// Гонка параллельных регистраций ждёт завершения первой транзакции
 /// и затем получает ошибку уникальности вместо SQLITE_BUSY.
@@ -25,6 +27,8 @@ pub enum DbError {
     Sql(#[from] sqlx::Error),
     #[error("failed to run migrations: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
+    #[error("legacy rooms transfer: community for owner {0} is missing")]
+    MissingGuild(i64),
 }
 
 /// Пул подключений к SQLite с наложенными миграциями.
@@ -54,6 +58,9 @@ impl Db {
             .connect_with(options)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
+        // Вторая часть миграции 0006: голосовые каналы старых комнат и
+        // дедупликация имён (последовательный алгоритм — см. legacy_rooms).
+        legacy_rooms::transfer_legacy_rooms(&pool).await?;
         Ok(Self { pool })
     }
 

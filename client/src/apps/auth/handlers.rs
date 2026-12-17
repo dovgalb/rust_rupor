@@ -28,7 +28,7 @@ pub fn on_ready(
         st.connected = true;
         st.connecting = false;
         st.identity = Some(Identity { user_id, username });
-        st.room = None;
+        st.call = None;
         st.muted = false;
         st.error = None;
         st.speaking.clear();
@@ -71,9 +71,8 @@ pub fn error_text(code: ErrorCode) -> &'static str {
         ErrorCode::UsernameTaken => "Username уже занят",
         ErrorCode::InvalidUsername => "Username: 3–32 символа без управляющих символов",
         ErrorCode::InvalidPassword => "Пароль: от 8 до 128 символов",
-        ErrorCode::RoomNotFound => "Комната с таким кодом не найдена",
-        ErrorCode::RoomFull => "Комната заполнена (максимум 8 участников)",
-        ErrorCode::InvalidRoomName => "Некорректное имя комнаты",
+        ErrorCode::VoiceChannelFull => "Голосовой канал заполнен (максимум 8 участников)",
+        ErrorCode::NotVoiceChannel => "Голос доступен только в голосовой комнате",
         ErrorCode::GuildNotFound => "Сервер не найден или у вас нет доступа",
         ErrorCode::NotGuildOwner => "Действие доступно только владельцу сервера",
         ErrorCode::OwnerCannotLeave => "Владелец не может покинуть свой сервер",
@@ -178,7 +177,7 @@ mod tests {
     #[test]
     fn other_errors_keep_session_alive() {
         let deps = deps();
-        assert!(on_error(ErrorCode::RoomFull, &deps).is_none());
+        assert!(on_error(ErrorCode::VoiceChannelFull, &deps).is_none());
         assert!(on_error(ErrorCode::BadPassword, &deps).is_none());
         assert!(on_error(ErrorCode::TooManyRequests, &deps).is_none());
         assert_eq!(

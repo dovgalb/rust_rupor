@@ -9,9 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use protocol::{
-    ChannelInfo, ChannelType, GuildInfo, GuildMember, InviteInfo, RoomInfo, RoomMember,
-};
+use protocol::{ChannelInfo, ChannelType, GuildInfo, GuildMember, InviteInfo, VoiceMember};
 use serde::Serialize;
 
 use crate::apps::chat::models::ChatState;
@@ -24,6 +22,18 @@ pub type RepaintHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Интервал «говорит» для подсветки в UI: мс с момента последнего кадра.
 pub const SPEAKING_WINDOW_MS: u64 = 1_000;
+
+/// Активный голосовой звонок: канал сообщества и его участники.
+/// Собирается из состояния протокола (`voice_channel_state`); живёт
+/// отдельно от выбранного сервера и открытой текстовой комнаты:
+/// навигация по серверу звонок не завершает.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ActiveCall {
+    pub channel_id: u64,
+    pub guild_id: u64,
+    pub name: String,
+    pub members: Vec<VoiceMember>,
+}
 
 /// Команда из UI в сетевой поток.
 #[derive(Debug)]
@@ -40,13 +50,14 @@ pub enum UiCommand {
     Reconnect,
     /// Переключить mute (клиент перестаёт передавать).
     SetMuted(bool),
-    CreateRoom {
-        name: String,
+    /// Войти в голосовой канал сообщества (проверка членства и типа
+    /// канала выполняется сервером).
+    JoinVoiceChannel {
+        channel_id: u64,
     },
-    JoinRoom {
-        code: String,
-    },
-    LeaveRoom,
+    /// Покинуть текущий голосовой канал: состояние чистится
+    /// оптимистично (сервер на подтверждение не отвечает).
+    LeaveVoiceChannel,
     /// Запросить список своих серверов-сообществ.
     ListGuilds,
     /// Создать сервер-сообщество.
@@ -127,15 +138,6 @@ pub struct Identity {
     pub username: String,
 }
 
-/// Активное голосовое подключение (старая комната, этап 08): данные
-/// протокола и участники. Отдельно от выбранного сервера и открытой
-/// текстовой комнаты: навигация по серверу звонок не завершает.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ActiveRoom {
-    pub info: RoomInfo,
-    pub members: Vec<RoomMember>,
-}
-
 /// Внутреннее состояние. Меняет сетевой поток, UI читает только
 /// через [`ClientSnapshot`].
 #[derive(Debug, Clone, Default)]
@@ -153,8 +155,10 @@ pub struct AppState {
     /// Идёт попытка подключения/аутентификации: экран входа блокирует
     /// повторную отправку формы (защита от повторного нажатия).
     pub connecting: bool,
-    /// Активное голосовое подключение (старая комната до этапа 08).
-    pub room: Option<ActiveRoom>,
+    /// Активный голосовой звонок: канал сообщества, его участники и
+    /// идентификаторы канала/сервера. Отдельно от выбранного сервера
+    /// и открытой текстовой комнаты: навигация звонок не завершает.
+    pub call: Option<ActiveCall>,
     pub muted: bool,
     /// Список своих серверов-сообществ (членства текущего пользователя).
     pub guilds: Vec<GuildInfo>,
@@ -220,8 +224,8 @@ pub struct ClientSnapshot {
     /// Идёт попытка подключения (форма входа заблокирована).
     pub connecting: bool,
     pub identity: Option<Identity>,
-    /// Активное голосовое подключение (старая комната до этапа 08).
-    pub room: Option<ActiveRoom>,
+    /// Активный голосовой звонок: канал сообщества и его участники.
+    pub call: Option<ActiveCall>,
     pub muted: bool,
     /// Список своих серверов-сообществ.
     pub guilds: Vec<GuildInfo>,
@@ -311,7 +315,7 @@ impl StateStore {
             can_reconnect: st.identity.is_some() && !st.connected && st.token.is_some(),
             connecting: st.connecting,
             identity: st.identity.clone(),
-            room: st.room.clone(),
+            call: st.call.clone(),
             muted: st.muted,
             guilds: st.guilds.clone(),
             selected_guild: st.selected_guild,
@@ -414,14 +418,13 @@ mod tests {
         });
         // Основной экран сообщества — сразу после входа.
         assert_eq!(store.snapshot().screen, Screen::Main);
-        // Голосовое подключение (старая комната) экран не меняет:
-        // навигация и звонок сосуществуют на основном экране.
+        // Голосовой звонок экран не меняет: навигация и звонок
+        // сосуществуют на основном экране.
         store.update(|st| {
-            st.room = Some(ActiveRoom {
-                info: RoomInfo {
-                    code: "ABC123".into(),
-                    name: "Комната".into(),
-                },
+            st.call = Some(ActiveCall {
+                channel_id: 7,
+                guild_id: 3,
+                name: "Гостиная".into(),
                 members: vec![],
             });
         });

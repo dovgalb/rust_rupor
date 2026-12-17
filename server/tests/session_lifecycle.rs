@@ -107,7 +107,7 @@ async fn expired_session_blocks_commands_with_fresh_clock() {
     clock.advance_secs(120);
 
     // Команда с истёкшей сессии отклоняется, сокет закрывается.
-    client.send(&ClientMessage::LeaveRoom {}).await;
+    client.send(&ClientMessage::LeaveVoiceChannel {}).await;
     client.recv_error(ErrorCode::SessionExpired).await;
     client.expect_closed().await;
 

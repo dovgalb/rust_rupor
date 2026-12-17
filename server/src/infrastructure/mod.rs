@@ -5,5 +5,6 @@
 pub mod clock;
 pub mod connections;
 pub mod db;
+pub(crate) mod legacy_rooms;
 pub mod rate_limit;
 pub mod ws;

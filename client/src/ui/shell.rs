@@ -63,7 +63,8 @@ impl eframe::App for RuporApp {
 mod tests {
     use super::*;
     use crate::infrastructure::clock::Clock;
-    use protocol::{RoomInfo, RoomMember};
+    use crate::infrastructure::state::ActiveCall;
+    use protocol::VoiceMember;
 
     /// Размер окна, совпадающий с дефолтом клиента.
     const WINDOW_WIDTH: f32 = 720.0;
@@ -211,21 +212,20 @@ mod tests {
         });
         assert!(render(&mut app, &ctx), "основной экран пуст");
 
-        // Голосовое подключение (старая комната) поверх основного экрана.
+        // Голосовой звонок в канале сообщества поверх основного экрана.
         app.state.update(|st| {
-            st.room = Some(crate::infrastructure::state::ActiveRoom {
-                info: RoomInfo {
-                    code: "ABC123".into(),
-                    name: "Комната".into(),
-                },
-                members: vec![RoomMember {
+            st.call = Some(ActiveCall {
+                channel_id: 7,
+                guild_id: 1,
+                name: "Гостиная".into(),
+                members: vec![VoiceMember {
                     user_id: 1,
                     username: "tester".into(),
                     muted: false,
                 }],
             });
         });
-        assert!(render(&mut app, &ctx), "голосовая карточка пуста");
+        assert!(render(&mut app, &ctx), "панель звонка пуста");
     }
 
     #[test]
@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn room_leave_click_sends_leave() {
+    fn call_panel_disconnect_click_sends_leave() {
         let ctx = egui::Context::default();
         let (handle, mut cmd_rx) = NetHandle::channel();
         let mut app = test_app_with(handle);
@@ -477,16 +477,16 @@ mod tests {
                 user_id: 1,
                 username: "tester".into(),
             });
-            st.room = Some(crate::infrastructure::state::ActiveRoom {
-                info: RoomInfo {
-                    code: "ABC123".into(),
-                    name: "Комната".into(),
-                },
+            st.call = Some(ActiveCall {
+                channel_id: 7,
+                guild_id: 1,
+                name: "Гостиная".into(),
                 members: vec![],
             });
         });
 
-        // Кадр 1: «Покинуть комнату» — единственная кнопка DANGER.
+        // Кадр 1: «Отключиться» — единственная кнопка DANGER на экране
+        // (сервер не выбран: «Покинуть сервер» нарисовано нет).
         let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
         let mut danger = None;
         for clipped in &output.shapes {
@@ -496,13 +496,16 @@ mod tests {
                 }
             }
         }
-        let center = danger.expect("кнопка выхода найдена");
+        let center = danger.expect("кнопка отключения найдена");
         output.drop_without_applying_deltas();
 
         let _ = ctx.run_ui(click_input(center), |ui| app.draw(ui));
         drop(ctx);
 
-        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::LeaveRoom)));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::LeaveVoiceChannel)
+        ));
     }
 
     /// Состояние основного экрана с сообществом: пользователь подключён.

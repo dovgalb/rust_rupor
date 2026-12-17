@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use protocol::{ChannelInfo, ChannelType, ErrorCode, ServerMessage};
 
+use crate::apps::audio::VoicePresence;
 use crate::apps::channels::models::{ChannelError, ChannelRecord};
 use crate::apps::channels::services::ChannelsService;
 use crate::apps::chat::subscriptions::ChatSubscriptions;
@@ -16,6 +17,7 @@ pub struct ChannelsHandler {
     service: ChannelsService,
     connections: Arc<ConnectionRegistry>,
     chat_subscriptions: Arc<ChatSubscriptions>,
+    voice: Arc<VoicePresence>,
 }
 
 impl ChannelsHandler {
@@ -23,11 +25,13 @@ impl ChannelsHandler {
         service: ChannelsService,
         connections: Arc<ConnectionRegistry>,
         chat_subscriptions: Arc<ChatSubscriptions>,
+        voice: Arc<VoicePresence>,
     ) -> Self {
         Self {
             service,
             connections,
             chat_subscriptions,
+            voice,
         }
     }
 
@@ -103,7 +107,10 @@ impl ChannelsHandler {
     /// Удалить комнату владельцем: событие уходит всем участникам
     /// сообщества. История комнаты удалена вместе с ней (CASCADE):
     /// подписки на комнату снимаются, рассылка в неё прекращается.
-    /// Клиент обновляет выбор, если удалённая комната была открыта.
+    /// Голосовое присутствие канала зачищается: кадры канала больше
+    /// не ретранслируются, участники чистят состояние по событию
+    /// `channel_deleted`. Клиент обновляет выбор, если удалённая
+    /// комната была открыта.
     pub async fn on_delete_channel(
         &self,
         ctx: &SocketContext,
@@ -112,8 +119,11 @@ impl ChannelsHandler {
         match self.service.delete(ctx.user_id, channel_id).await {
             Ok(guild_id) => {
                 // Комната удалена: подписки чата сняты (история
-                // удалена вместе с комнатой, восстановить чат нельзя).
+                // удалена вместе с комнатой, восстановить чат нельзя),
+                // голос канала зачищен (для текстового канала —
+                // присутствие пуста, вызов безопасен).
                 self.chat_subscriptions.remove_channel(channel_id);
+                self.voice.remove_channel(channel_id);
                 self.broadcast_guild(
                     guild_id,
                     None,

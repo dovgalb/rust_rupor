@@ -200,17 +200,16 @@ fn navigation_does_not_end_active_call() {
     let harness = harness_with_selected_guild();
     push_default_channels(&harness);
 
-    // Активное голосовое подключение (старая комната до этапа 08).
-    harness.push_server(&ServerMessage::RoomState {
-        room: protocol::RoomInfo {
-            code: "ABC123".into(),
-            name: "Комната".into(),
-        },
+    // Активный голосовой звонок в канале сообщества.
+    harness.push_server(&ServerMessage::VoiceChannelState {
+        channel_id: 11,
+        guild_id: GUILD_ID,
+        name: "Гостиная".into(),
         members: vec![],
     });
     harness.wait(|h| h.audio.start_count() == 1);
 
-    // Навигация по серверу звонок не завершает: состояние комнаты
+    // Навигация по серверу звонок не завершает: состояние звонка
     // и звук живы, экран основной.
     harness.commands(UiCommand::SelectChannel {
         channel_id: Some(10),
@@ -220,7 +219,7 @@ fn navigation_does_not_end_active_call() {
     harness.wait(|h| h.snapshot().selected_guild.is_none());
 
     let snapshot = harness.snapshot();
-    assert!(snapshot.room.is_some(), "навигация не сбросила звонок");
+    assert!(snapshot.call.is_some(), "навигация не сбросила звонок");
     assert_eq!(snapshot.screen, Screen::Main);
     assert!(harness.audio.running());
     assert_eq!(harness.audio.stop_count(), 0);

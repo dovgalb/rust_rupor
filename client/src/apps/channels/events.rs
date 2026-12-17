@@ -1,34 +1,29 @@
-//! События приложения каналов: состояние старой комнаты и движения
-//! её участников, комнаты серверов-сообществ (этап 05).
+//! События приложения каналов: голосовой звонок в канале сообщества
+//! (этап 08) и комнаты серверов-сообществ (этап 05).
 //!
 //! События списка и удаления комнат могут сменить открытую комнату
 //! (соседняя вместо удалённой): выбор чата перестраивается приложением
 //! чата (отписка от прежней комнаты, подписка и история новой).
 
-use protocol::{ChannelInfo, ChannelType, RoomInfo, RoomMember};
+use protocol::{ChannelInfo, ChannelType, VoiceMember};
 
 use crate::apps::auth::session::SessionDeps;
 use crate::apps::chat::handlers::commands as chat_commands;
 use crate::infrastructure::session::NetSession;
-use crate::infrastructure::state::ActiveRoom;
+use crate::infrastructure::state::ActiveCall;
 
-/// Полное состояние комнаты: показать состав и (ре)запустить звук.
+/// Полное состояние голосового канала (подтверждение входа): показать
+/// состав и (ре)запустить звук.
 ///
-/// Звук запускается один раз на вход в комнату; повторное состояние
-/// (смена комнаты при живом звуке) сбрасывает микшер. Ошибка звука
-/// не рвёт протокол: пользователь увидит статус.
-pub fn on_room_state(
-    session: &mut NetSession,
-    room: RoomInfo,
-    members: Vec<RoomMember>,
-    deps: &SessionDeps,
-) {
+/// Звук запускается один раз на вход в канал; повторное состояние
+/// (переход в другой канал при живом звуке) сбрасывает микшер и
+/// подсветку: данные прежнего канала устарели. Ошибка звука не рвёт
+/// протокол: текстовый чат остаётся доступным, причина — в статусе.
+pub fn on_voice_channel_state(session: &mut NetSession, call: ActiveCall, deps: &SessionDeps) {
     deps.state.update(|st| {
-        st.room = Some(ActiveRoom {
-            info: room,
-            members,
-        });
+        st.call = Some(call);
         st.error = None;
+        st.speaking.clear();
     });
 
     let user_id = deps
@@ -41,41 +36,57 @@ pub fn on_room_state(
         deps.audio.reset();
     } else if let Err(e) = deps.audio.start(user_id, session.frames_sender()) {
         // Аудио недоступно (нет устройств): текстовый протокол
-        // продолжает работать, пользователь увидит статус.
+        // продолжает работать, пользователь увидит причину.
         eprintln!("аудиосессия не запущена: {e}");
         deps.state
             .update(|st| st.status = format!("Аудио недоступно: {e}"));
     }
 }
 
-/// В комнату пришёл участник: добавить в состав, если ещё нет.
-pub fn on_peer_joined(deps: &SessionDeps, member: RoomMember) {
+/// В голосовой канал пришёл участник: добавить в состав звонка, если
+/// событие относится к активному каналу и участника ещё нет.
+pub fn on_voice_peer_joined(deps: &SessionDeps, channel_id: u64, member: VoiceMember) {
     deps.state.update(|st| {
-        if let Some(room) = &mut st.room {
-            if !room.members.iter().any(|m| m.user_id == member.user_id) {
-                room.members.push(member);
+        if let Some(call) = &mut st.call {
+            if call.channel_id != channel_id {
+                return; // событие чужого канала: состояние не смешиваем
+            }
+            if !call.members.iter().any(|m| m.user_id == member.user_id) {
+                call.members.push(member);
             }
         }
     });
 }
 
-/// Участник покинул комнату: выбросить из состава и из подсветки,
-/// удалить его слот в микшере.
-pub fn on_peer_left(deps: &SessionDeps, user_id: u64) {
-    deps.audio.peer_left(user_id);
+/// Участник покинул голосовой канал: выбросить из состава и из
+/// подсветки, удалить его слот в микшере. Событие чужого канала
+/// игнорируется.
+pub fn on_voice_peer_left(deps: &SessionDeps, channel_id: u64, user_id: u64) {
+    let mut matched = false;
     deps.state.update(|st| {
-        if let Some(room) = &mut st.room {
-            room.members.retain(|m| m.user_id != user_id);
+        if let Some(call) = &mut st.call {
+            if call.channel_id == channel_id {
+                matched = true;
+                call.members.retain(|m| m.user_id != user_id);
+            }
         }
-        st.speaking.remove(&user_id);
+        if matched {
+            st.speaking.remove(&user_id);
+        }
     });
+    if matched {
+        deps.audio.peer_left(user_id);
+    }
 }
 
-/// Изменился mute участника: обновить в составе.
-pub fn on_peer_muted(deps: &SessionDeps, user_id: u64, muted: bool) {
+/// Изменился mute участника голосового канала: обновить в составе.
+pub fn on_voice_peer_muted(deps: &SessionDeps, channel_id: u64, user_id: u64, muted: bool) {
     deps.state.update(|st| {
-        if let Some(room) = &mut st.room {
-            if let Some(member) = room.members.iter_mut().find(|m| m.user_id == user_id) {
+        if let Some(call) = &mut st.call {
+            if call.channel_id != channel_id {
+                return;
+            }
+            if let Some(member) = call.members.iter_mut().find(|m| m.user_id == user_id) {
                 member.muted = muted;
             }
         }
@@ -151,6 +162,9 @@ pub fn on_channel_renamed(deps: &SessionDeps, guild_id: u64, channel_id: u64, na
 /// Комната удалена: убрать из списка. Если удалена открытая текстовая
 /// комната — выбрать доступную соседнюю или показать пустое состояние;
 /// смена открытой комнаты перестраивает чат (подписка, история).
+/// Если удалён активный голосовой канал — звонок завершён: звук
+/// остановлен, состояние звонка очищено (присутствие на сервере уже
+/// зачищено).
 pub async fn on_channel_deleted(
     session: &mut NetSession,
     deps: &SessionDeps,
@@ -159,7 +173,19 @@ pub async fn on_channel_deleted(
 ) {
     let mut previous = None;
     let mut current = None;
+    let mut call_dropped = false;
     deps.state.update(|st| {
+        // Активный голосовой канал удалён: звонок завершён.
+        if st
+            .call
+            .as_ref()
+            .is_some_and(|call| call.channel_id == channel_id)
+        {
+            st.call = None;
+            st.muted = false;
+            st.speaking.clear();
+            call_dropped = true;
+        }
         if st.selected_guild != Some(guild_id) {
             return;
         }
@@ -175,6 +201,9 @@ pub async fn on_channel_deleted(
         }
         current = st.selected_channel;
     });
+    if call_dropped {
+        deps.audio.stop();
+    }
     if previous != current {
         chat_commands::resubscribe_on_selection_change(session, deps, previous, current).await;
     }
@@ -188,8 +217,8 @@ fn sort_channels(channels: &mut [ChannelInfo]) {
 /// Соседняя комната после исчезновения открытой (по позиции удалённой):
 /// ближайшая текстовая комната — сначала следующая по позиции, затем
 /// предыдущая; если текстовых комнат нет — `None` (пустое состояние).
-/// Открыта всегда текстовая комната: голосовые звонком не открываются
-/// до этапа 08.
+/// Открыта всегда текстовая комната: голосовой канал — это звонок,
+/// а не переписка.
 fn replacement_channel(channels: &[ChannelInfo], removed_position: Option<i64>) -> Option<u64> {
     let text: Vec<&ChannelInfo> = channels
         .iter()

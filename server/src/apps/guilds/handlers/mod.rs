@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use protocol::{ErrorCode, GuildInfo, GuildMember, InviteInfo, ServerMessage};
 
+use crate::apps::audio::VoicePresence;
 use crate::apps::guilds::models::{GuildError, GuildMemberRecord, GuildRecord, InviteRecord};
 use crate::apps::guilds::services::GuildService;
 use crate::infrastructure::connections::{ConnectionRegistry, OutMessage, SocketContext};
@@ -14,13 +15,19 @@ use crate::infrastructure::connections::{ConnectionRegistry, OutMessage, SocketC
 pub struct GuildHandler {
     service: GuildService,
     connections: Arc<ConnectionRegistry>,
+    voice: Arc<VoicePresence>,
 }
 
 impl GuildHandler {
-    pub fn new(service: GuildService, connections: Arc<ConnectionRegistry>) -> Self {
+    pub fn new(
+        service: GuildService,
+        connections: Arc<ConnectionRegistry>,
+        voice: Arc<VoicePresence>,
+    ) -> Self {
         Self {
             service,
             connections,
+            voice,
         }
     }
 
@@ -112,10 +119,16 @@ impl GuildHandler {
     }
 
     /// Выход участника: покинувшему уходит `guild_left`, остальным —
-    /// `guild_member_left`. Владелец получить отказ `OwnerCannotLeave`.
+    /// `guild_member_left`. Голос покинувшего зачищается: если его
+    /// канал принадлежит уходящему сообществу, остальные участники
+    /// канала получают `voice_peer_left`. Владелец получить отказ
+    /// `OwnerCannotLeave`.
     pub async fn on_leave_guild(&self, ctx: &SocketContext, guild_id: u64) -> Vec<ServerMessage> {
         match self.service.leave(ctx.user_id, guild_id).await {
             Ok(()) => {
+                // Членство снято: голос в каналах сообщества больше
+                // не держим (кадры уходящего не ретранслируются).
+                self.voice.remove_user_from_guild(guild_id, ctx.user_id);
                 self.broadcast_guild(
                     guild_id,
                     None,

@@ -8,7 +8,7 @@
 
 mod support;
 
-use protocol::{frame, ClientMessage, ErrorCode, RoomInfo, RoomMember, ServerMessage};
+use protocol::{frame, ClientMessage, ErrorCode, ServerMessage, VoiceMember};
 use support::{failing_factory, Harness};
 
 use client::infrastructure::state::{Identity, Screen, UiCommand};
@@ -31,10 +31,13 @@ fn harness_with_session(token: &str, user_id: u64, username: &str) -> Harness {
     harness
 }
 
-fn room_info() -> RoomInfo {
-    RoomInfo {
-        code: "ABC123".into(),
-        name: "Комната".into(),
+/// Состояние голосового канала сообщества (подтверждение входа).
+fn voice_state(members: Vec<VoiceMember>) -> ServerMessage {
+    ServerMessage::VoiceChannelState {
+        channel_id: 7,
+        guild_id: 3,
+        name: "Гостиная".into(),
+        members,
     }
 }
 
@@ -276,28 +279,27 @@ fn address_change_does_not_send_previous_server_token() {
 }
 
 #[test]
-fn room_state_starts_audio_once_and_repeated_state_only_resets() {
+fn voice_channel_state_starts_audio_once_and_repeated_state_only_resets() {
     let harness = harness_with_session("token-42", 7, "anya");
-    let members = vec![RoomMember {
+    let members = vec![VoiceMember {
         user_id: 7,
         username: "anya".into(),
         muted: false,
     }];
 
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: members.clone(),
-    });
-    // Голосовое подключение не меняет экран: основной экран
-    // сообщества остаётся, звонок — его часть.
-    harness.wait(|h| h.snapshot().screen == Screen::Main && h.snapshot().room.is_some());
+    harness.push_server(&voice_state(members.clone()));
+    // Голосовой звонок не меняет экран: основной экран сообщества
+    // остаётся, звонок — его часть.
+    harness.wait(|h| h.snapshot().screen == Screen::Main && h.snapshot().call.is_some());
     harness.wait(|h| h.audio.start_count() == 1);
     assert!(harness.audio.running());
 
-    // Повторное состояние (смена комнаты при живом звуке) не
+    // Повторное состояние (переход в другой канал при живом звуке) не
     // перезапускает аудио, а сбрасывает микшер.
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
+    harness.push_server(&ServerMessage::VoiceChannelState {
+        channel_id: 8,
+        guild_id: 3,
+        name: "Кухня".into(),
         members,
     });
     harness.wait(|h| h.audio.reset_count() == 1);
@@ -306,29 +308,23 @@ fn room_state_starts_audio_once_and_repeated_state_only_resets() {
 }
 
 #[test]
-fn leave_room_sends_command_stops_audio_and_clears_state() {
+fn leave_voice_channel_sends_command_stops_audio_and_clears_state() {
     let harness = harness_with_session("token-42", 7, "anya");
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![],
-    });
+    harness.push_server(&voice_state(vec![]));
     harness.wait(|h| h.audio.start_count() == 1);
 
-    harness.commands(UiCommand::LeaveRoom);
+    harness.commands(UiCommand::LeaveVoiceChannel);
     // Сервер на leave не отвечает: чистка оптимистичная. Экран не
-    // меняется: голосовое подключение — часть основного экрана.
-    harness.wait(|h| h.snapshot().room.is_none() && h.audio.stop_count() >= 1);
+    // меняется: голосовой звонок — часть основного экрана.
+    harness.wait(|h| h.snapshot().call.is_none() && h.audio.stop_count() >= 1);
     assert_eq!(harness.snapshot().screen, Screen::Main);
-    assert!(harness.sent_contains(&ClientMessage::LeaveRoom {}));
+    assert!(harness.sent_contains(&ClientMessage::LeaveVoiceChannel {}));
 }
 
 #[test]
 fn disconnect_stops_audio_and_reports_lost_connection() {
     let harness = harness_with_session("token-42", 7, "anya");
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![],
-    });
+    harness.push_server(&voice_state(vec![]));
     harness.wait(|h| h.audio.start_count() == 1);
 
     harness.close_connection();
@@ -336,10 +332,12 @@ fn disconnect_stops_audio_and_reports_lost_connection() {
         let snapshot = h.snapshot();
         snapshot.status == "Соединение потеряно"
             && !snapshot.connected
-            && snapshot.room.is_none()
+            && snapshot.call.is_none()
             && snapshot.screen == Screen::Main
     });
-    // Личность и токен сохранены: переподключение возможно.
+    // Личность и токен сохранены: переподключение возможно. Микрофон
+    // не включается самопроизвольно: звонок требует явного повторного
+    // входа в канал.
     assert!(harness.snapshot().identity.is_some());
     assert!(harness.audio.stop_count() >= 1);
 }
@@ -347,10 +345,7 @@ fn disconnect_stops_audio_and_reports_lost_connection() {
 #[test]
 fn logout_returns_to_auth_and_stops_audio() {
     let harness = harness_with_session("token-42", 7, "anya");
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![],
-    });
+    harness.push_server(&voice_state(vec![]));
     harness.wait(|h| h.audio.start_count() == 1);
 
     harness.commands(UiCommand::Logout);
@@ -424,10 +419,7 @@ fn mute_command_sends_and_updates_state() {
 #[test]
 fn encoded_frames_reach_network_only_when_unmuted() {
     let harness = harness_with_session("token-42", 7, "anya");
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![],
-    });
+    harness.push_server(&voice_state(vec![]));
     harness.wait(|h| h.audio.start_count() == 1);
 
     // Кадр «микрофона» (через канал аудио) уходит в сеть.
@@ -469,15 +461,12 @@ fn peer_frames_reach_audio_and_own_echo_is_ignored() {
 #[test]
 fn speaking_highlight_follows_clock() {
     let harness = harness_with_session("token-42", 7, "anya");
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![RoomMember {
-            user_id: 8,
-            username: "boris".into(),
-            muted: false,
-        }],
-    });
-    harness.wait(|h| h.snapshot().room.is_some());
+    harness.push_server(&voice_state(vec![VoiceMember {
+        user_id: 8,
+        username: "boris".into(),
+        muted: false,
+    }]));
+    harness.wait(|h| h.snapshot().call.is_some());
 
     harness.push_binary([frame::build_header(8, 1).as_slice(), b"x"].concat());
     harness.wait(|h| h.snapshot().speaking.contains(&8));
@@ -490,29 +479,29 @@ fn speaking_highlight_follows_clock() {
 #[test]
 fn peer_left_removes_member_and_mixer_slot() {
     let harness = harness_with_session("token-42", 7, "anya");
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![
-            RoomMember {
-                user_id: 7,
-                username: "anya".into(),
-                muted: false,
-            },
-            RoomMember {
-                user_id: 8,
-                username: "boris".into(),
-                muted: false,
-            },
-        ],
-    });
+    harness.push_server(&voice_state(vec![
+        VoiceMember {
+            user_id: 7,
+            username: "anya".into(),
+            muted: false,
+        },
+        VoiceMember {
+            user_id: 8,
+            username: "boris".into(),
+            muted: false,
+        },
+    ]));
     harness.wait(|h| h.audio.start_count() == 1);
 
-    harness.push_server(&ServerMessage::PeerLeft { user_id: 8 });
+    harness.push_server(&ServerMessage::VoicePeerLeft {
+        channel_id: 7,
+        user_id: 8,
+    });
     harness.wait(|h| {
         h.snapshot()
-            .room
+            .call
             .as_ref()
-            .is_some_and(|room| room.members.len() == 1)
+            .is_some_and(|call| call.members.len() == 1)
     });
     assert!(harness.audio.peer_left_users().contains(&8));
 }
@@ -525,9 +514,6 @@ fn malformed_json_is_ignored_and_session_survives() {
         "{не json".into(),
     ));
     // Сессия жива: следующее сообщение обрабатывается.
-    harness.push_server(&ServerMessage::RoomState {
-        room: room_info(),
-        members: vec![],
-    });
-    harness.wait(|h| h.snapshot().room.is_some());
+    harness.push_server(&voice_state(vec![]));
+    harness.wait(|h| h.snapshot().call.is_some());
 }

@@ -110,7 +110,8 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
         .connections
         .register(outcome.identity.user_id, out_tx.clone());
     if connection.replaced_existing {
-        // Старый сокет вытеснен: он покидает комнату с peer_left.
+        // Старый сокет вытеснен: он покидает голосовой канал с
+        // peer_left (его кадры больше не ретранслируются).
         container.voice.remove_user(outcome.identity.user_id);
     }
 
@@ -181,7 +182,7 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
                         }
                     }
                     Some(Ok(Message::Binary(frame))) => {
-                        container.audio.on_frame(ctx.user_id, frame.to_vec());
+                        container.audio.on_frame(&ctx, frame.to_vec());
                     }
                     Some(Ok(Message::Close(_))) | None => close = true,
                     Some(Ok(_)) => {}
@@ -260,12 +261,12 @@ async fn route(
     msg: ClientMessage,
 ) -> (Vec<ServerMessage>, bool) {
     match msg {
-        ClientMessage::CreateRoom { name } => {
-            (container.rooms.on_create_room(ctx, &name).await, false)
-        }
-        ClientMessage::JoinRoom { code } => (container.rooms.on_join_room(ctx, &code).await, false),
-        ClientMessage::LeaveRoom {} => {
-            container.rooms.on_leave_room(ctx);
+        ClientMessage::JoinVoiceChannel { channel_id } => (
+            container.audio.on_join_voice_channel(ctx, channel_id).await,
+            false,
+        ),
+        ClientMessage::LeaveVoiceChannel {} => {
+            container.audio.on_leave_voice_channel(ctx);
             (vec![], false)
         }
         ClientMessage::ListGuilds {} => (container.guilds.on_list_guilds(ctx).await, false),

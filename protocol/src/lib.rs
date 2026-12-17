@@ -28,7 +28,13 @@ use serde::{Deserialize, Serialize};
 ///   страницами) и привязка ошибок к запросу (`request_id` в `error`).
 ///   Сервер отклоняет клиентов версий 1–4: новые команды без нового
 ///   сервера молча терялись бы, поэтому несовместимость проверяется явно.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// - 6 — этап 08 refactor-промпта: голос на комнатах сообществ (вход
+///   по `channel_id`, события присутствия с идентификатором комнаты,
+///   проверка заголовка кадра) и новые коды ошибок голосовых каналов.
+///   Старые команды комнат (`create_room`, `join_room`, `leave_room`)
+///   и вход по коду удалены: старые комнаты перенесены в сообщества
+///   миграцией 0006. Сервер отклоняет клиентов версий 1–5.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Минимальная длина username.
 pub const USERNAME_MIN_LEN: usize = 3;
@@ -40,8 +46,6 @@ pub const PASSWORD_MIN_LEN: usize = 8;
 /// Значение завышено намеренно (OWASP: не запрещать длинные пароли),
 /// но ограничивает объём работы Argon2 и размер кадра.
 pub const PASSWORD_MAX_LEN: usize = 128;
-/// Максимальная длина имени комнаты.
-pub const ROOM_NAME_MAX_LEN: usize = 64;
 /// Максимальная длина названия сервера-сообщества.
 pub const GUILD_NAME_MAX_LEN: usize = 64;
 /// Максимальная длина имени комнаты сообществ (`channels`).
@@ -81,12 +85,13 @@ pub enum ClientMessage {
         current_password: String,
         new_password: String,
     },
-    /// Создать комнату и войти в неё (текущую комнату атомарно покидает).
-    CreateRoom { name: String },
-    /// Войти в комнату по коду (текущую комнату атомарно покидает).
-    JoinRoom { code: String },
-    /// Покинуть текущую комнату.
-    LeaveRoom {},
+    /// Войти в голосовой канал сообщества (текущий голос атомарно
+    /// покидается). Требует членства в сообществе комнаты; тип
+    /// комнаты — только `voice`. Ответ — `voice_channel_state`.
+    JoinVoiceChannel { channel_id: u64 },
+    /// Покинуть текущий голос. Сервер не отвечает: клиент чистит
+    /// состояние оптимистично (звук останавливается).
+    LeaveVoiceChannel {},
     /// Состояние mute клиента; сервер только рассылает его остальным.
     Mute { muted: bool },
     /// Список своих серверов-сообществ (членства текущего пользователя).
@@ -184,17 +189,32 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    /// Полное состояние комнаты: отправляется после create/join.
-    RoomState {
-        room: RoomInfo,
-        members: Vec<RoomMember>,
+    /// Полное состояние голосового канала: отправляется после входа
+    /// (`join_voice_channel`). Событийная часть присутствия (вход,
+    /// выход, mute) рассылается остальным участникам канала.
+    VoiceChannelState {
+        channel_id: u64,
+        guild_id: u64,
+        name: String,
+        members: Vec<VoiceMember>,
     },
-    /// В комнату пришёл участник.
-    PeerJoined { member: RoomMember },
-    /// Участник покинул комнату (в том числе при обрыве сокета).
-    PeerLeft { user_id: u64 },
-    /// Изменился mute участника.
-    PeerMuted { user_id: u64, muted: bool },
+    /// В голосовой канал пришёл участник: рассылка участникам канала
+    /// (вошедшему не уходит).
+    VoicePeerJoined {
+        channel_id: u64,
+        member: VoiceMember,
+    },
+    /// Участник покинул голосовой канал (в том числе при обрыве
+    /// сокета, вытеснении, удалении канала и выходе с сервера):
+    /// рассылка участникам канала.
+    VoicePeerLeft { channel_id: u64, user_id: u64 },
+    /// Изменился mute участника голосового канала: рассылка
+    /// участникам канала.
+    VoicePeerMuted {
+        channel_id: u64,
+        user_id: u64,
+        muted: bool,
+    },
     /// Пароль успешно изменён: все сессии пользователя отозваны,
     /// сервер закрывает сокет, требуется повторный вход.
     PasswordChanged {},
@@ -361,18 +381,11 @@ pub struct ChannelInfo {
     pub position: i64,
 }
 
-/// Информация о комнате.
+/// Участник голосового канала в составе `voice_channel_state` /
+/// `voice_peer_joined`. Имя отображается так, как его ввёл пользователь.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoomInfo {
-    pub code: String,
-    pub name: String,
-}
-
-/// Участник комнаты в составе `room_state`/`peer_joined`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoomMember {
+pub struct VoiceMember {
     pub user_id: u64,
-    /// Имя так, как его ввёл пользователь.
     pub username: String,
     pub muted: bool,
 }
@@ -400,12 +413,11 @@ pub enum ErrorCode {
     UsernameTaken,
     /// Username не проходит проверку длины/символов.
     InvalidUsername,
-    /// Комната с таким кодом не найдена.
-    RoomNotFound,
-    /// В комнате достигнут лимит участников.
-    RoomFull,
-    /// Имя комнаты не проходит проверку.
-    InvalidRoomName,
+    /// Голосовой канал достиг лимита участников (`MAX_ROOM_MEMBERS`).
+    VoiceChannelFull,
+    /// Комната существует и доступна, но не является голосовой:
+    /// вход в голос возможен только в комнаты типа `voice`.
+    NotVoiceChannel,
     /// Сервер-сообщество не найдено или пользователь в него не входит
     /// (единый код: наличие чужого сообщества не раскрывается).
     GuildNotFound,
@@ -487,19 +499,6 @@ pub fn validate_password(password: &str) -> Result<(), ErrorCode> {
     } else {
         Ok(())
     }
-}
-
-/// Проверка имени комнаты: непустое, до `ROOM_NAME_MAX_LEN` символов,
-/// без управляющих символов.
-pub fn validate_room_name(name: &str) -> Result<(), ErrorCode> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > ROOM_NAME_MAX_LEN {
-        return Err(ErrorCode::InvalidRoomName);
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(ErrorCode::InvalidRoomName);
-    }
-    Ok(())
 }
 
 /// Проверка названия сервера-сообщества: непустое после trim,
@@ -598,17 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_room_name_boundaries() {
-        assert_eq!(validate_room_name("Комната"), Ok(()));
-        assert_eq!(validate_room_name("   "), Err(ErrorCode::InvalidRoomName));
-        assert_eq!(validate_room_name(&"я".repeat(ROOM_NAME_MAX_LEN)), Ok(()));
-        assert_eq!(
-            validate_room_name(&"я".repeat(ROOM_NAME_MAX_LEN + 1)),
-            Err(ErrorCode::InvalidRoomName)
-        );
-    }
-
-    #[test]
     fn validate_password_boundaries() {
         assert!(validate_password(&"a".repeat(PASSWORD_MIN_LEN)).is_ok());
         assert_eq!(
@@ -661,13 +649,8 @@ mod tests {
             current_password: "secret123".into(),
             new_password: "new-secret456".into(),
         });
-        roundtrip_client(&ClientMessage::CreateRoom {
-            name: "lobby".into(),
-        });
-        roundtrip_client(&ClientMessage::JoinRoom {
-            code: "ABC123".into(),
-        });
-        roundtrip_client(&ClientMessage::LeaveRoom {});
+        roundtrip_client(&ClientMessage::JoinVoiceChannel { channel_id: 5 });
+        roundtrip_client(&ClientMessage::LeaveVoiceChannel {});
         roundtrip_client(&ClientMessage::Mute { muted: true });
         roundtrip_client(&ClientMessage::Mute { muted: false });
         roundtrip_client(&ClientMessage::ListGuilds {});
@@ -736,33 +719,37 @@ mod tests {
             username: "ivan".into(),
         });
         roundtrip_server(&ServerMessage::Error {
-            code: ErrorCode::RoomFull,
+            code: ErrorCode::VoiceChannelFull,
             request_id: None,
         });
         roundtrip_server(&ServerMessage::Error {
             code: ErrorCode::MessageTooLong,
             request_id: Some("req-1".into()),
         });
-        roundtrip_server(&ServerMessage::RoomState {
-            room: RoomInfo {
-                code: "ABC123".into(),
-                name: "lobby".into(),
-            },
-            members: vec![RoomMember {
+        roundtrip_server(&ServerMessage::VoiceChannelState {
+            channel_id: 5,
+            guild_id: 7,
+            name: "Гостиная".into(),
+            members: vec![VoiceMember {
                 user_id: 1,
                 username: "ivan".into(),
                 muted: false,
             }],
         });
-        roundtrip_server(&ServerMessage::PeerJoined {
-            member: RoomMember {
+        roundtrip_server(&ServerMessage::VoicePeerJoined {
+            channel_id: 5,
+            member: VoiceMember {
                 user_id: 2,
                 username: "anna".into(),
                 muted: true,
             },
         });
-        roundtrip_server(&ServerMessage::PeerLeft { user_id: 3 });
-        roundtrip_server(&ServerMessage::PeerMuted {
+        roundtrip_server(&ServerMessage::VoicePeerLeft {
+            channel_id: 5,
+            user_id: 3,
+        });
+        roundtrip_server(&ServerMessage::VoicePeerMuted {
+            channel_id: 5,
             user_id: 3,
             muted: true,
         });
@@ -906,22 +893,23 @@ mod tests {
 
     #[test]
     fn client_message_type_field_is_snake_case() {
-        let json = serde_json::to_string(&ClientMessage::CreateRoom { name: "x".into() })
+        let json = serde_json::to_string(&ClientMessage::JoinVoiceChannel { channel_id: 5 })
             .expect("serialize");
-        assert!(json.contains("\"type\":\"create_room\""), "{json}");
+        assert!(json.contains("\"type\":\"join_voice_channel\""), "{json}");
 
-        let json = serde_json::to_string(&ClientMessage::LeaveRoom {}).expect("serialize");
-        assert_eq!(json, "{\"type\":\"leave_room\"}");
+        let json = serde_json::to_string(&ClientMessage::LeaveVoiceChannel {}).expect("serialize");
+        assert_eq!(json, "{\"type\":\"leave_voice_channel\"}");
     }
 
     #[test]
     fn server_message_type_field_is_snake_case() {
-        let json = serde_json::to_string(&ServerMessage::PeerMuted {
+        let json = serde_json::to_string(&ServerMessage::VoicePeerMuted {
+            channel_id: 5,
             user_id: 1,
             muted: false,
         })
         .expect("serialize");
-        assert!(json.contains("\"type\":\"peer_muted\""), "{json}");
+        assert!(json.contains("\"type\":\"voice_peer_muted\""), "{json}");
     }
 
     #[test]
@@ -947,8 +935,12 @@ mod tests {
             "\"too_many_requests\""
         );
         assert_eq!(
-            serde_json::to_string(&ErrorCode::RoomNotFound).expect("serialize"),
-            "\"room_not_found\""
+            serde_json::to_string(&ErrorCode::VoiceChannelFull).expect("serialize"),
+            "\"voice_channel_full\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::NotVoiceChannel).expect("serialize"),
+            "\"not_voice_channel\""
         );
         assert_eq!(
             serde_json::to_string(&ErrorCode::Internal).expect("serialize"),
@@ -957,9 +949,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_v5_and_change_password_is_snake_case() {
+    fn protocol_version_is_v6_and_change_password_is_snake_case() {
         assert_eq!(
-            PROTOCOL_VERSION, 5,
+            PROTOCOL_VERSION, 6,
             "несовместимое изменение — версия поднята"
         );
         let json = serde_json::to_string(&ClientMessage::ChangePassword {
@@ -1194,11 +1186,11 @@ mod tests {
         // Обратная совместимость формы: ошибка без привязки к запросу
         // сериализуется без поля request_id.
         let json = serde_json::to_string(&ServerMessage::Error {
-            code: ErrorCode::RoomFull,
+            code: ErrorCode::VoiceChannelFull,
             request_id: None,
         })
         .expect("serialize");
-        assert_eq!(json, "{\"type\":\"error\",\"code\":\"room_full\"}");
+        assert_eq!(json, "{\"type\":\"error\",\"code\":\"voice_channel_full\"}");
         // Форма с привязкой к запросу.
         let json = serde_json::to_string(&ServerMessage::Error {
             code: ErrorCode::MessageTooLong,
@@ -1208,11 +1200,12 @@ mod tests {
         assert!(json.contains("\"request_id\":\"r1\""), "{json}");
         // Отсутствие поля разбирается как None.
         let parsed: ServerMessage =
-            serde_json::from_str(r#"{"type":"error","code":"room_full"}"#).expect("deserialize");
+            serde_json::from_str(r#"{"type":"error","code":"voice_channel_full"}"#)
+                .expect("deserialize");
         assert_eq!(
             parsed,
             ServerMessage::Error {
-                code: ErrorCode::RoomFull,
+                code: ErrorCode::VoiceChannelFull,
                 request_id: None
             }
         );

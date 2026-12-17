@@ -11,6 +11,7 @@ use eframe::egui;
 
 use crate::apps::auth::views::AuthView;
 use crate::apps::channels::views::ServerScreen;
+use crate::apps::settings::views::SettingsScreen;
 use crate::di::ClientContainer;
 use crate::infrastructure::runtime::NetHandle;
 use crate::infrastructure::state::{ClientSnapshot, Screen, StateStore, UiCommand};
@@ -20,6 +21,9 @@ pub struct RuporApp {
     commands: NetHandle,
     auth: AuthView,
     server: ServerScreen,
+    /// Экран настроек (окно поверх основного): открыт кнопкой рядом
+    /// с профилем.
+    settings: SettingsScreen,
 }
 
 impl RuporApp {
@@ -30,6 +34,7 @@ impl RuporApp {
             commands: container.commands,
             auth: AuthView::new(),
             server: ServerScreen::new(),
+            settings: SettingsScreen::new(container.audio_service, container.settings),
         }
     }
 
@@ -37,7 +42,19 @@ impl RuporApp {
     /// пользователя (за кадр возможно несколько), если они есть.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let snapshot = self.state.snapshot();
-        let intents = self.draw_screen(ui, &snapshot);
+        // Выход из аккаунта или смена пароля: экран входа — настройки
+        // закрыты, локальные проверки остановлены.
+        if snapshot.identity.is_none() && self.settings.is_open() {
+            self.settings.cancel_close();
+        }
+        let mut intents = self.draw_screen(ui, &snapshot);
+        if self.server.settings_open_clicked {
+            self.server.settings_open_clicked = false;
+            self.settings.open();
+        }
+        if snapshot.screen == Screen::Main && self.settings.is_open() {
+            intents.extend(self.settings.draw(ui, &snapshot));
+        }
         for cmd in intents {
             self.commands.send(cmd);
         }
@@ -146,6 +163,26 @@ mod tests {
             modifiers: egui::Modifiers::default(),
         });
         input
+    }
+
+    /// Кнопка «Настройки» в заголовке: самая левая BUTTON_BG-поверхность
+    /// в верхней части окна (справа от имени пользователя; остальные
+    /// кнопки заголовка — правее, центральные формы — акцентные).
+    fn header_settings_button_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
+        let mut best: Option<(f32, egui::Pos2)> = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
+                if rect_shape.fill == crate::ui::theme::BUTTON_BG
+                    && rect_shape.rect.min.y < 60.0
+                    && best
+                        .as_ref()
+                        .is_none_or(|(x, _)| rect_shape.rect.min.x < *x)
+                {
+                    best = Some((rect_shape.rect.min.x, rect_shape.rect.center()));
+                }
+            }
+        }
+        best.map(|(_, center)| center)
     }
 
     #[test]
@@ -463,6 +500,7 @@ mod tests {
             commands: handle,
             auth: AuthView::new(),
             server: ServerScreen::new(),
+            settings: SettingsScreen::new(container.audio_service, container.settings),
         }
     }
 
@@ -704,5 +742,81 @@ mod tests {
                 text,
             }) if !request_id.is_empty() && text == "черновик"
         ));
+    }
+
+    #[test]
+    fn header_settings_button_opens_settings_window() {
+        // Клик по кнопке «Настройки» рядом с профилем открывает окно.
+        let ctx = egui::Context::default();
+        // Тема применяется: обычные кнопки рисуются цветом BUTTON_BG.
+        crate::ui::theme::apply(&ctx);
+        let mut app = test_app();
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+        });
+
+        // Кадр 1: найти кнопку «Настройки».
+        let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
+        let center = header_settings_button_center(&output).expect("кнопка «Настройки» не найдена");
+        output.drop_without_applying_deltas();
+
+        // Кадр 2: клик — окно открывается в этом же кадре. Дельты
+        // текстур нового окна обрабатываются явно.
+        let output = ctx.run_ui(click_input(center), |ui| app.draw(ui));
+        output.drop_without_applying_deltas();
+        drop(ctx);
+
+        assert!(app.settings.is_open(), "окно настроек не открылось");
+    }
+
+    #[test]
+    fn settings_render_during_call() {
+        // Окно настроек рисуются поверх основного экрана во время
+        // звонка (приёмка этапа 10: раздел доступен во время звонка).
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+            st.call = Some(ActiveCall {
+                channel_id: 7,
+                guild_id: 1,
+                name: "Гостиная".into(),
+                members: vec![],
+            });
+        });
+        app.settings.open();
+        assert!(render(&mut app, &ctx), "окно настроек пустое");
+    }
+
+    #[test]
+    fn settings_close_on_logout() {
+        // Выход из аккаунта: экран входа, окно настроек закрыто.
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.state.update(|st| {
+            st.connected = true;
+            st.identity = Some(crate::infrastructure::state::Identity {
+                user_id: 1,
+                username: "tester".into(),
+            });
+        });
+        app.server.settings_open_clicked = true;
+        render(&mut app, &ctx);
+        assert!(app.settings.is_open());
+
+        app.state.update(|st| st.identity = None);
+        render(&mut app, &ctx);
+        assert!(
+            !app.settings.is_open(),
+            "окно осталось открытым после выхода"
+        );
     }
 }

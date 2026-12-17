@@ -10,6 +10,8 @@ use std::sync::Arc;
 use crate::apps::audio::backend::CpalBackend;
 use crate::apps::audio::{AudioController, AudioService, CpalAudioController, NullAudioService};
 use crate::apps::auth::session::{self, SessionDeps};
+use crate::apps::settings::repositories::{FileSettingsRepository, MemorySettingsRepository};
+use crate::apps::settings::services::SettingsService;
 use crate::infrastructure::clock::{Clock, SystemClock};
 use crate::infrastructure::runtime::{spawn_runtime_thread, NetHandle};
 use crate::infrastructure::state::{AppState, RepaintHook, StateStore};
@@ -24,6 +26,9 @@ pub struct ClientContainer {
     /// локальные проверки. Сетевой поток работает с тем же объектом
     /// через [`AudioController`].
     pub audio_service: Arc<dyn AudioService>,
+    /// Сервис настроек звука: применение выбора, сохранение в файл,
+    /// загрузка при запуске (этап 10).
+    pub settings: Arc<SettingsService>,
 }
 
 impl ClientContainer {
@@ -36,6 +41,12 @@ impl ClientContainer {
             repaint,
         ));
         let audio = Arc::new(CpalAudioController::new(Arc::new(CpalBackend)));
+        let audio_service: Arc<dyn AudioService> = audio.clone();
+        let settings = Self::build_settings(audio_service.clone());
+        // Сохранённый выбор загружается при запуске: выбор и усиления
+        // применяются без включения захвата (звонок стартует только
+        // по входу в комнату).
+        settings.restore_saved();
         let deps = SessionDeps {
             state: Arc::clone(&state),
             transport: ws_transport_factory(),
@@ -46,7 +57,8 @@ impl ClientContainer {
         Self {
             state,
             commands,
-            audio_service: audio,
+            audio_service,
+            settings,
         }
     }
 
@@ -59,6 +71,7 @@ impl ClientContainer {
         transport: TransportFactory,
         audio: Arc<dyn AudioController>,
         service: Arc<dyn AudioService>,
+        settings: Arc<SettingsService>,
     ) -> Self {
         let state = Arc::new(StateStore::new(AppState::default(), clock, repaint));
         let deps = SessionDeps {
@@ -72,19 +85,44 @@ impl ClientContainer {
             state,
             commands,
             audio_service: service,
+            settings,
         }
     }
 
     /// Сборка для тестов интерфейса: состояние и мёртвый handle команд,
     /// сетевого цикла нет. Сервис звука — нулевой объект: UI-тесты не
-    /// требуют устройств и звуковой подсистемы.
+    /// требуют устройств и звуковой подсистемы. Настройки — в памяти:
+    /// тесты интерфейса не трогают каталог конфигурации пользователя.
     pub fn for_ui_tests(state: Arc<StateStore>) -> Self {
         let (commands, cmd_rx) = NetHandle::channel();
         drop(cmd_rx);
+        let audio_service: Arc<dyn AudioService> = Arc::new(NullAudioService);
         Self {
             state,
             commands,
-            audio_service: Arc::new(NullAudioService),
+            settings: Arc::new(SettingsService::new(
+                audio_service.clone(),
+                Arc::new(MemorySettingsRepository::new()),
+            )),
+            audio_service,
+        }
+    }
+
+    /// Сервис настроек: файловый репозиторий в каталоге конфигурации
+    /// пользователя текущей ОС; если каталог недоступен — репозиторий
+    /// в памяти и предупреждение (настройки действуют до завершения
+    /// приложения).
+    fn build_settings(audio: Arc<dyn AudioService>) -> Arc<SettingsService> {
+        match FileSettingsRepository::platform() {
+            Ok(repo) => Arc::new(SettingsService::new(audio, Arc::new(repo))),
+            Err(_) => {
+                let service = Arc::new(SettingsService::new(
+                    audio,
+                    Arc::new(MemorySettingsRepository::new()),
+                ));
+                service.note_warning("Каталог конфигурации недоступен: настройки не сохраняются");
+                service
+            }
         }
     }
 }

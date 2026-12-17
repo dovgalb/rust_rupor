@@ -45,6 +45,9 @@ pub struct ServerScreen {
     confirm_delete: Option<u64>,
     /// Экран переписки открытой комнаты (история, отправка, черновики).
     chat: ChatScreen,
+    /// Пользователь нажал «Настройки»: оболочка считывает флаг и
+    /// открывает экран настроек.
+    pub(crate) settings_open_clicked: bool,
     /// Список участников раскрыт (широкое окно).
     pub(crate) members_open: bool,
     /// Узкое окно: панели каналов и участников свёрнуты до кнопки.
@@ -63,6 +66,7 @@ impl ServerScreen {
             renaming: None,
             confirm_delete: None,
             chat: ChatScreen::new(),
+            settings_open_clicked: false,
             members_open: true,
             narrow_channels_open: false,
             narrow_members_open: false,
@@ -145,6 +149,11 @@ impl ServerScreen {
                 .map(|id| id.username.as_str())
                 .unwrap_or("?");
             ui.label(RichText::new(username).strong());
+            // Настройки рядом с профилем: доступны и до подключения
+            // к голосу, и во время звонка.
+            if ui.button("Настройки").clicked() {
+                self.settings_open_clicked = true;
+            }
 
             if !snapshot.connected {
                 ui.colored_label(theme::WARN, "нет соединения");

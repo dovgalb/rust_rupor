@@ -128,6 +128,12 @@ pub enum UiCommand {
     /// Догрузить старую страницу истории открытой комнаты
     /// (прокрутка вверх или кнопка «Загрузить старше»).
     LoadOlderMessages,
+    /// Сменить пароль: сервер проверяет текущий пароль, отзывает все
+    /// сессии и отвечает `PasswordChanged` — требуется повторный вход.
+    ChangePassword {
+        current_password: String,
+        new_password: String,
+    },
     Logout,
 }
 

@@ -13,7 +13,7 @@
 //!   ([`negotiate_input`] / [`negotiate_output`]): формат сэмплов, каналы,
 //!   частота; неподдерживаемые форматы дают понятную ошибку.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use protocol::audio::SAMPLE_RATE_HZ;
 
@@ -30,7 +30,8 @@ pub struct DeviceInfo {
 }
 
 /// Запрос на направление: системное устройство по умолчанию или конкретное.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+/// Deserialize — для загрузки сохранённого выбора (этап 10).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DeviceChoice {
     /// Системное по умолчанию (или первое устройство, если дефолта нет).
     #[default]

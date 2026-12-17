@@ -516,6 +516,13 @@ async fn handle_ui_command(
             chat_commands::load_older_messages(session, deps).await;
             None
         }
+        UiCommand::ChangePassword {
+            current_password,
+            new_password,
+        } => {
+            auth_handlers::change_password(session, &current_password, &new_password).await;
+            None
+        }
         UiCommand::Logout => {
             let _ = session.send_message(&ClientMessage::Logout {}).await;
             Some(SessionEnd::Logout)

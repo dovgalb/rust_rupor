@@ -1,9 +1,10 @@
 //! Обработчики авторизации: события `ready` и `error` сетевого потока
 //! и решение о судьбе сессии при каждой ошибке.
 
-use protocol::ErrorCode;
+use protocol::{ClientMessage, ErrorCode};
 
 use super::session::{SessionDeps, SessionEnd};
+use crate::infrastructure::session::NetSession;
 use crate::infrastructure::state::Identity;
 
 /// Успешная авторизация (`ready`): соединение установлено, личность
@@ -34,6 +35,19 @@ pub fn on_ready(
         st.speaking.clear();
         st.status = "Подключено".into();
     });
+}
+
+/// Смена пароля (экран настроек, раздел «Учётная запись»): сервер
+/// проверяет текущий пароль, отзывает все сессии и отвечает
+/// `PasswordChanged` — сессия завершается, требуется повторный вход
+/// (итог обрабатывает цикл сессии).
+pub async fn change_password(session: &mut NetSession, current: &str, new: &str) {
+    let _ = session
+        .send_message(&ClientMessage::ChangePassword {
+            current_password: current.to_string(),
+            new_password: new.to_string(),
+        })
+        .await;
 }
 
 /// Ошибка сервера (`error`): человекочитаемый текст в состояние и

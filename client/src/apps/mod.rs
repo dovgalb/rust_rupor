@@ -8,3 +8,4 @@ pub mod auth;
 pub mod channels;
 pub mod chat;
 pub mod guilds;
+pub mod settings;

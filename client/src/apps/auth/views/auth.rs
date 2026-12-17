@@ -6,17 +6,20 @@
 //! в UI-потоке и в разделяемое состояние не попадает, а после отправки
 //! формы секреты очищаются.
 //!
-//! Удобства формы (этап 03): подтверждение пароля при регистрации,
-//! показ и скрытие пароля, подсказки по правилам (лимиты продублированы
-//! с сервером), отправка по Enter, состояние ожидания и защита от
-//! повторного нажатия.
+//! Удобства формы: подтверждение пароля при регистрации, показ и
+//! скрытие пароля, подсказки по правилам (лимиты продублированы с
+//! сервером), отправка по Enter, состояние ожидания и защита от
+//! повторного нажатия. Флаг «Запомнить пароль» сохраняет учётные
+//! данные для автовхода на этом компьютере; сохранённые адрес и имя
+//! пользователя предзаполняют форму (пароль — никогда).
 
 use eframe::egui::{Key, RichText, Ui};
 
+use crate::apps::auth::models::SavedCredentials;
 use crate::infrastructure::state::{ClientSnapshot, UiCommand};
 use crate::ui::theme;
 use crate::ui::widgets::{
-    caption, card, column, password_field, primary_button, status_area, text_field,
+    caption, card, column, full_width_primary_button, password_field, status_area, text_field,
 };
 
 /// Адрес сервера по умолчанию: локальная разработка — `ws://` до
@@ -40,19 +43,36 @@ pub struct AuthView {
     pub(crate) password_confirm: String,
     pub(crate) mode: AuthMode,
     pub(crate) show_password: bool,
+    /// «Запомнить пароль»: сохранить учётные данные для автовхода
+    /// (файл в каталоге конфигурации пользователя).
+    pub(crate) remember: bool,
     /// Ошибка локальной проверки формы (до отправки).
     pub(crate) form_error: Option<String>,
 }
 
 impl AuthView {
+    /// Пустая форма: режим входа, «Запомнить пароль» включён.
     pub fn new() -> Self {
+        Self::with_account(None)
+    }
+
+    /// Форма с предзаполнением из сохранённых учётных данных: адрес
+    /// сервера и имя пользователя подставлены, пароль — нет (секрет
+    /// не попадает в UI до явного ввода; автовход выполняет сетевой
+    /// поток по файлу).
+    pub fn with_account(saved: Option<&SavedCredentials>) -> Self {
+        let (server, username) = match saved {
+            Some(creds) => (creds.server.clone(), creds.username.clone()),
+            None => (DEFAULT_SERVER.into(), String::new()),
+        };
         Self {
-            server: DEFAULT_SERVER.into(),
-            username: String::new(),
+            server,
+            username,
             password: String::new(),
             password_confirm: String::new(),
             mode: AuthMode::Login,
             show_password: false,
+            remember: true,
             form_error: None,
         }
     }
@@ -63,14 +83,14 @@ impl AuthView {
         let mut intent = None;
         column(ui, |ui| {
             ui.add_space(48.0);
-            ui.label(RichText::new("Rast Rupor").size(30.0).strong());
+            ui.label(RichText::new("Rupor").size(30.0).strong());
             ui.add_space(2.0);
-            ui.label(RichText::new("голосовые комнаты").color(theme::TEXT_WEAK));
+            ui.label(RichText::new("голосовые комнаты и чаты сообществ").color(theme::TEXT_WEAK));
             ui.add_space(32.0);
 
             card(ui, |ui| {
                 self.draw_mode_tabs(ui);
-                ui.add_space(12.0);
+                ui.add_space(14.0);
 
                 caption(ui, "СЕРВЕР");
                 text_field(ui, &mut self.server, "ws://host:port или wss://host:port");
@@ -87,7 +107,9 @@ impl AuthView {
                     "от 8 до 128 символов",
                     !self.show_password,
                 );
-                ui.toggle_value(&mut self.show_password, "Показать пароль");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_password, "Показать пароль");
+                });
                 if self.mode == AuthMode::Register {
                     ui.add_space(12.0);
                     caption(ui, "ПОДТВЕРЖДЕНИЕ ПАРОЛЯ");
@@ -98,7 +120,15 @@ impl AuthView {
                         !self.show_password,
                     );
                 }
-                ui.add_space(16.0);
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.remember, "Запомнить пароль");
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Пароль сохранится в файле на этом компьютере (автовход при следующем запуске)")
+                        .small()
+                        .color(theme::TEXT_WEAK),
+                );
+                ui.add_space(14.0);
 
                 if let Some(error) = &self.form_error {
                     ui.colored_label(theme::ERROR, error.as_str());
@@ -120,7 +150,7 @@ impl AuthView {
                 };
                 let clicked = ui
                     .add_enabled_ui(!snapshot.connecting, |ui| {
-                        primary_button(ui, label).clicked()
+                        full_width_primary_button(ui, label).clicked()
                     })
                     .inner;
                 if (enter_pressed || clicked) && !snapshot.connecting {
@@ -195,6 +225,7 @@ impl AuthView {
             username: self.username.clone(),
             password,
             register: self.mode == AuthMode::Register,
+            remember: self.remember,
         })
     }
 }

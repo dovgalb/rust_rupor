@@ -1,10 +1,8 @@
 //! Файловый репозиторий настроек: JSON в каталоге конфигурации
 //! пользователя соответствующей ОС, атомарная запись.
 //!
-//! Каталоги (без сторонних зависимостей, только `std::env`):
-//! * macOS: `~/Library/Application Support/Rupor`;
-//! * Linux: `$XDG_CONFIG_HOME/Rupor` или `~/.config/Rupor`;
-//! * Windows: `%APPDATA%\Rupor`.
+//! Каталог — [`config_dir`](crate::infrastructure::config_dir)
+//! (macOS, Linux, Windows; без сторонних зависимостей).
 //!
 //! Секреты в файл не записываются; список устройств на сервер не
 //! отправляется.
@@ -14,9 +12,8 @@ use std::path::{Path, PathBuf};
 
 use super::{SettingsError, SettingsRepository};
 use crate::apps::settings::models::{AudioSettings, SETTINGS_VERSION};
+use crate::infrastructure::config_dir::config_dir;
 
-/// Имя каталога настроек в каталоге конфигурации пользователя.
-pub const CONFIG_DIR_NAME: &str = "Rupor";
 /// Имя файла настроек.
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
@@ -103,46 +100,6 @@ impl SettingsRepository for FileSettingsRepository {
         }
         Ok(())
     }
-}
-
-/// Каталог конфигурации пользователя: `std::env`, без дополнительных
-/// зависимостей. `None` — домашний каталог определить не удалось.
-fn config_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let dir = home_dir().map(|home| {
-        home.join("Library")
-            .join("Application Support")
-            .join(CONFIG_DIR_NAME)
-    });
-    #[cfg(target_os = "linux")]
-    let dir = xdg_config_home()
-        .or_else(|| home_dir().map(|home| home.join(".config")))
-        .map(|base| base.join(CONFIG_DIR_NAME));
-    #[cfg(target_os = "windows")]
-    let dir = std::env::var_os("APPDATA")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join("AppData").join("Ro")))
-        .map(|base| base.join(CONFIG_DIR_NAME));
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let dir = home_dir().map(|home| home.join(format!(".{CONFIG_DIR_NAME}")));
-    dir
-}
-
-/// `$XDG_CONFIG_HOME`, если задан и непустой.
-#[cfg(target_os = "linux")]
-fn xdg_config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-/// Домашний каталог процесса.
-fn home_dir() -> Option<PathBuf> {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]

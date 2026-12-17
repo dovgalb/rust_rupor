@@ -40,6 +40,7 @@ fn harness_logged_in() -> Harness {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Ready {
         token: Some("token-123".into()),

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use protocol::{ClientMessage, ServerMessage};
 
 use client::apps::audio::{AudioController, AudioError, AudioService, NullAudioService};
+use client::apps::auth::models::SavedCredentials;
+use client::apps::auth::repositories::MemoryCredentialsRepository;
 use client::apps::settings::repositories::MemorySettingsRepository;
 use client::apps::settings::services::SettingsService;
 use client::di::ClientContainer;
@@ -325,6 +327,9 @@ pub struct Harness {
     transport: TestTransportHandle,
     pub audio: Arc<TestAudioController>,
     pub clock: Arc<TestClock>,
+    /// Репозиторий учётных данных в памяти: предзаполнение (автовход)
+    /// и проверки сохранения/очистки.
+    pub credentials: Arc<MemoryCredentialsRepository>,
 }
 
 /// Срок ожидания состояния: сетевой цикл асинхронный, тесты ждут
@@ -342,6 +347,27 @@ impl Harness {
     pub fn with_factory(factory: Option<TransportFactory>) -> Self {
         let transport = TestTransportHandle::new();
         let factory = factory.unwrap_or_else(|| transport.factory());
+        Self::build(
+            factory,
+            transport,
+            Arc::new(MemoryCredentialsRepository::new()),
+        )
+    }
+
+    /// Сборка с предзаполненными учётными данными: репозиторий
+    /// сеется до запуска сетевого цикла (тест автовхода).
+    pub fn start_with_credentials(credentials: SavedCredentials) -> Self {
+        let transport = TestTransportHandle::new();
+        let repo = Arc::new(MemoryCredentialsRepository::new());
+        repo.seed(credentials);
+        Self::build(transport.factory(), transport, repo)
+    }
+
+    fn build(
+        factory: TransportFactory,
+        transport: TestTransportHandle,
+        credentials: Arc<MemoryCredentialsRepository>,
+    ) -> Self {
         let audio = Arc::new(TestAudioController::new());
         let clock = Arc::new(TestClock::new());
         let repaint: RepaintHook = Arc::new(|| {});
@@ -356,6 +382,8 @@ impl Harness {
             service.clone(),
             Arc::new(MemorySettingsRepository::new()),
         ));
+        // Учётные данные: репозиторий в памяти (тесты автовхода
+        // предзаполняют его через `start_with_credentials`).
         let container = ClientContainer::with_dependencies(
             repaint,
             clock_boxed,
@@ -363,12 +391,14 @@ impl Harness {
             audio_boxed,
             service,
             settings,
+            credentials.clone(),
         );
         Self {
             container,
             transport,
             audio,
             clock,
+            credentials,
         }
     }
 

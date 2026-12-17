@@ -11,6 +11,7 @@ mod support;
 use protocol::{frame, ClientMessage, ErrorCode, ServerMessage, VoiceMember};
 use support::{failing_factory, Harness};
 
+use client::apps::auth::models::SavedCredentials;
 use client::infrastructure::state::{Identity, Screen, UiCommand};
 
 /// Собрать harness и провести вход: Connect → Ready с токеном.
@@ -21,6 +22,7 @@ fn harness_with_session(token: &str, user_id: u64, username: &str) -> Harness {
         username: username.into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Ready {
         token: Some(token.into()),
@@ -50,6 +52,7 @@ fn connect_command_sends_login_then_register_for_registration() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.wait(|h| {
         h.sent()
@@ -67,6 +70,7 @@ fn connect_command_sends_login_then_register_for_registration() {
         username: "boris".into(),
         password: "password123".into(),
         register: true,
+        remember: false,
     });
     harness.wait(|h| h.snapshot().status == "Уже подключено");
 
@@ -80,6 +84,7 @@ fn connect_command_sends_login_then_register_for_registration() {
         username: "boris".into(),
         password: "password123".into(),
         register: true,
+        remember: false,
     });
     harness.wait(|h| {
         h.sent()
@@ -116,6 +121,7 @@ fn bad_password_shows_error_and_session_stays_alive() {
         username: "anya".into(),
         password: "bad".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::BadPassword,
@@ -198,6 +204,7 @@ fn too_many_requests_shows_error_and_session_stays_alive() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::TooManyRequests,
@@ -228,6 +235,7 @@ fn address_change_does_not_send_previous_server_token() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Ready {
         token: Some("token-a".into()),
@@ -244,6 +252,7 @@ fn address_change_does_not_send_previous_server_token() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Error {
         code: ErrorCode::BadPassword,
@@ -397,6 +406,7 @@ fn connect_failure_shows_error() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.wait(|h| {
         h.snapshot()
@@ -516,4 +526,178 @@ fn malformed_json_is_ignored_and_session_survives() {
     // Сессия жива: следующее сообщение обрабатывается.
     harness.push_server(&voice_state(vec![]));
     harness.wait(|h| h.snapshot().call.is_some());
+}
+
+// --- Автовход и сохранение учётных данных ---
+
+/// Автовход: сохранённые учётные данные подключают сетевой цикл
+/// при запуске — без команды UI.
+#[test]
+fn auto_login_uses_saved_credentials() {
+    let harness = Harness::start_with_credentials(SavedCredentials::new(
+        "ws://saved.local/ws",
+        "anya",
+        "password123",
+    ));
+    harness.wait(|h| {
+        h.sent().iter().any(|m| {
+            matches!(
+                m,
+                ClientMessage::Login { username, password, .. }
+                    if username == "anya" && password == "password123"
+            )
+        })
+    });
+    assert_eq!(
+        harness.dialed(),
+        vec!["ws://saved.local/ws".to_string()],
+        "автовход идёт к сохранённому адресу"
+    );
+}
+
+/// «Запомнить пароль»: успешный вход сохраняет учётные данные.
+#[test]
+fn login_with_remember_saves_credentials() {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+        remember: true,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-42".into()),
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+    assert_eq!(
+        harness.credentials.stored(),
+        Some(SavedCredentials::new(
+            "ws://test.local/ws",
+            "anya",
+            "password123"
+        )),
+        "учётные данные сохранены для автовхода"
+    );
+}
+
+/// Вход в другой аккаунт без «Запомнить пароль»: сохранённые данные
+/// прежнего аккаунта забываются (иначе автовход вошёл бы в старый).
+#[test]
+fn login_without_remember_clears_saved_credentials() {
+    let harness = Harness::start();
+    // Первый вход с запоминанием: данные сохранены.
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+        remember: true,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-42".into()),
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+    harness.close_connection();
+    harness.wait(|h| h.snapshot().status == "Соединение потеряно");
+
+    // Вход другим аккаунтом без запоминания.
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "boris".into(),
+        password: "password123".into(),
+        register: false,
+        remember: false,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-43".into()),
+        user_id: 8,
+        username: "boris".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+    assert!(
+        harness.credentials.stored().is_none(),
+        "прежние учётные данные должны быть забыты"
+    );
+}
+
+/// Выход из аккаунта забывает пароль на этом компьютере: автовход
+/// становится недоступен до следующего «Запомнить пароль».
+#[test]
+fn logout_clears_saved_credentials() {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+        remember: true,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-42".into()),
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+
+    harness.commands(UiCommand::Logout);
+    harness.wait(|h| h.snapshot().status == "Вы вышли из системы");
+    assert!(
+        harness.credentials.stored().is_none(),
+        "пароль забыт при выходе"
+    );
+}
+
+/// Смена пароля отзывает сессии и забывает сохранённый (старый)
+/// пароль: после повторного входа сохраняется новый.
+#[test]
+fn password_change_clears_saved_credentials() {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+        remember: true,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-42".into()),
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+
+    harness.push_server(&ServerMessage::PasswordChanged {});
+    harness.wait(|h| h.snapshot().status == "Пароль изменён, войдите заново");
+    assert!(
+        harness.credentials.stored().is_none(),
+        "старый пароль забыт при смене"
+    );
+}
+
+/// Обрыв соединения не забывает сохранённые данные: пароль ещё
+/// действителен, автовход повторит попытку при следующем запуске.
+#[test]
+fn disconnect_keeps_saved_credentials() {
+    let harness = Harness::start();
+    harness.commands(UiCommand::Connect {
+        server: "ws://test.local/ws".into(),
+        username: "anya".into(),
+        password: "password123".into(),
+        register: false,
+        remember: true,
+    });
+    harness.push_server(&ServerMessage::Ready {
+        token: Some("token-42".into()),
+        user_id: 7,
+        username: "anya".into(),
+    });
+    harness.wait(|h| h.snapshot().connected);
+    harness.close_connection();
+    harness.wait(|h| h.snapshot().status == "Соединение потеряно");
+    assert!(harness.credentials.stored().is_some());
 }

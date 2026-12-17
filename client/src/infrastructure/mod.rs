@@ -4,6 +4,7 @@
 //! слоями исключены.
 
 pub mod clock;
+pub mod config_dir;
 pub mod runtime;
 pub mod session;
 pub mod state;

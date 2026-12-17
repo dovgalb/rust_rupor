@@ -2,8 +2,10 @@
 //! пагинация и восстановление после обрыва.
 //!
 //! Раскладка: история — область прокрутки (новые сообщения прижаты к
-//! низу), под ней — поле ввода. Прокрутка вверх запрашивает старую
-//! страницу истории, «К новым сообщениям» возвращает к низу.
+//! низу), под ней — поле ввода в скруглённой рамке. Прокрутка вверх
+//! запрашивает старую страницу истории, «К новым сообщениям»
+//! возвращает к низу. Заголовок комнаты рисуется заголовком основного
+//! экрана, здесь его нет.
 //!
 //! Буфер черновика редактируется виджетом на месте и зеркалится в
 //! состояние (`UpdateDraft`): при смене комнаты буфер пересинхронизируется
@@ -15,19 +17,19 @@
 //! «отправляется», подтверждение или ошибка с кнопкой «Повторить»
 //! (тот же `request_id` и текст — идемпотентность сервера).
 
-use eframe::egui::{self, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui};
+use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers, RichText, Ui};
 use protocol::MESSAGE_MAX_LEN;
 
 use crate::apps::chat::models::{ChatState, PendingState};
 use crate::apps::chat::services::{make_request_id, now_nanos};
 use crate::infrastructure::state::{ClientSnapshot, UiCommand};
 use crate::ui::theme;
-use crate::ui::widgets::card;
+use crate::ui::widgets::avatar;
 
 /// Высота, зарезервированная под поле ввода чата (поле, подсказка,
-/// счётчик, отступы карточки): история занимает оставшуюся высоту
+/// счётчик, отступы рамки): история занимает оставшуюся высоту
 /// центра, поле ввода целиком видно без прокрутки центра.
-const INPUT_RESERVE: f32 = 175.0;
+const INPUT_RESERVE: f32 = 110.0;
 /// Минимальная высота истории (очень низкое окно).
 const MIN_HISTORY_HEIGHT: f32 = 140.0;
 /// Порог «у верхушки списка»: автозагрузка старой страницы.
@@ -39,6 +41,8 @@ const BOTTOM_SCROLL_THRESHOLD: f32 = 2.0;
 /// заведомо слишком большой офсет (например, `f32::MAX`) переполняет
 /// промежуточные вычисления и даёт NaN.
 const JUMP_TO_BOTTOM_OFFSET: f32 = 1_000_000.0;
+/// Минимальная ширина поля ввода (кнопка «Отправить» справа).
+const INPUT_MIN_WIDTH: f32 = 120.0;
 
 pub struct ChatScreen {
     /// Зеркало черновика: буфер, который редактирует виджет на месте.
@@ -87,28 +91,15 @@ impl ChatScreen {
         self.sync_draft(&snapshot.chat);
         let history_height = (center_height - INPUT_RESERVE).max(MIN_HISTORY_HEIGHT);
 
-        card(ui, |ui| {
-            let name = snapshot
-                .chat
-                .channel_id
-                .and_then(|id| snapshot.channels.iter().find(|c| c.id == id))
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            ui.label(RichText::new(format!("# {name}")).size(20.0).strong());
-            ui.add_space(6.0);
-            match snapshot.chat.channel_id {
-                Some(channel_id) => {
-                    self.draw_conversation(ui, snapshot, channel_id, history_height, intents);
-                }
-                None => {
-                    ui.label(
-                        RichText::new("Выберите текстовую комнату")
-                            .small()
-                            .color(theme::TEXT_WEAK),
-                    );
-                }
+        match snapshot.chat.channel_id {
+            Some(channel_id) => {
+                self.draw_conversation(ui, snapshot, channel_id, history_height, intents);
             }
-        });
+            None => {
+                ui.add_space(24.0);
+                ui.label(RichText::new("Выберите текстовую комнату").color(theme::TEXT_WEAK));
+            }
+        }
     }
 
     /// Смена комнаты: буфер черновика — из черновиков состояния,
@@ -142,7 +133,9 @@ impl ChatScreen {
     ) {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("chat_history")
-            .auto_shrink([false, true])
+            // Высота заполняет зарезервированную область (не сжимается
+            // под контент): поле ввода прижато к низу центра.
+            .auto_shrink([false, false])
             .max_height(history_height)
             .stick_to_bottom(true);
         if self.jump_to_bottom {
@@ -199,10 +192,9 @@ impl ChatScreen {
             return;
         }
 
-        let my_id = snapshot.identity.as_ref().map(|id| id.user_id);
         for message in &chat.messages {
-            self.draw_message(ui, my_id, message);
-            ui.add_space(8.0);
+            self.draw_message(ui, message);
+            ui.add_space(10.0);
         }
         for pending in &chat.pending {
             match &pending.state {
@@ -210,7 +202,7 @@ impl ChatScreen {
                     self.draw_pending(ui, "Вы", &pending.text, "Отправляется…", None);
                 }
                 PendingState::Sent { message } => {
-                    self.draw_message(ui, my_id, message);
+                    self.draw_message(ui, message);
                 }
                 PendingState::Failed { error } => {
                     // Повтор: тот же request_id и текст (идемпотентность
@@ -226,7 +218,7 @@ impl ChatScreen {
                     }
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
         }
 
         // Коррекция prepend: контент вырос вверх — сместить прокрутку
@@ -244,25 +236,26 @@ impl ChatScreen {
         self.prev_content_height = content_height;
     }
 
-    /// Строка сообщения: автор с временем и текст с переносом строк.
-    fn draw_message(&self, ui: &mut Ui, my_id: Option<u64>, message: &protocol::ChatMessage) {
-        let name_color = if Some(message.author_id) == my_id {
-            theme::ACCENT
-        } else {
-            theme::TEXT
-        };
+    /// Строка сообщения в духе Discord: аватар автора, имя (цвет — по
+    /// идентификатору), время и текст с переносом строк.
+    fn draw_message(&self, ui: &mut Ui, message: &protocol::ChatMessage) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&message.author_name)
-                    .strong()
-                    .color(name_color),
-            );
-            let time = format_message_time(message.sent_at);
-            if !time.is_empty() {
-                ui.label(RichText::new(time).small().color(theme::TEXT_WEAK));
-            }
+            avatar(ui, &message.author_name, message.author_id, 32.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&message.author_name)
+                            .strong()
+                            .color(theme::name_color(message.author_id)),
+                    );
+                    let time = format_message_time(message.sent_at);
+                    if !time.is_empty() {
+                        ui.label(RichText::new(time).small().color(theme::TEXT_WEAK));
+                    }
+                });
+                ui.add(egui::Label::new(RichText::new(&message.text)).wrap());
+            });
         });
-        ui.add(egui::Label::new(RichText::new(&message.text)).wrap());
     }
 
     /// Строка неотправленного сообщения: статус (отправляется / ошибка)
@@ -287,10 +280,10 @@ impl ChatScreen {
         ui.add(egui::Label::new(RichText::new(text)).wrap());
     }
 
-    /// Поле ввода: Enter — отправить, Shift+Enter — новая строка
-    /// (`return_key` виджета). Счётчик символов — предел протокола;
-    /// отправка блокируется для пустого или слишком длинного текста.
-    /// Изменения буфера зеркалятся в состояние (`UpdateDraft`).
+    /// Поле ввода в скруглённой рамке: Enter — отправить, Shift+Enter —
+    /// новая строка (`return_key` виджета). Счётчик символов — предел
+    /// протокола; отправка блокируется для пустого или слишком длинного
+    /// текста. Изменения буфера зеркалятся в состояние (`UpdateDraft`).
     fn draw_input(
         &mut self,
         ui: &mut Ui,
@@ -298,16 +291,66 @@ impl ChatScreen {
         channel_id: u64,
         intents: &mut Vec<UiCommand>,
     ) {
-        let edit = egui::TextEdit::multiline(&mut self.draft_text)
-            .hint_text("Сообщение")
-            .desired_width(ui.available_width())
-            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-        let response = ui.add(edit);
+        // Флаг отправки виджетами внутри рамки; решение об отправке
+        // принимается после рамки (когда черновик зеркален в состояние).
+        let mut send = false;
+        egui::Frame::new()
+            .fill(theme::INPUT_BG)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.draft_text)
+                        .hint_text("Написать сообщение")
+                        .desired_width((ui.available_width() - 110.0).max(INPUT_MIN_WIDTH))
+                        .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+                    let response = ui.add(edit);
 
-        // Enter при фокусе на поле ввода — отправка (Shift+Enter
-        // вставляет перенос и отправкой не считается).
-        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-        let mut send = enter_pressed && response.has_focus();
+                    // Enter при фокусе на поле ввода — отправка
+                    // (Shift+Enter вставляет перенос и отправкой не
+                    // считается).
+                    let enter_pressed =
+                        ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+                    if enter_pressed && response.has_focus() {
+                        send = true;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new("Отправить")
+                                .fill(theme::ACCENT)
+                                .corner_radius(egui::CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        send = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Enter — отправить, Shift+Enter — новая строка")
+                            .small()
+                            .color(theme::TEXT_WEAK),
+                    );
+                    ui.with_layout(
+                        eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                        |ui| {
+                            let count = self.draft_text.chars().count();
+                            let count_color = if count > MESSAGE_MAX_LEN {
+                                theme::ERROR
+                            } else {
+                                theme::TEXT_WEAK
+                            };
+                            ui.label(
+                                RichText::new(format!("{count}/{MESSAGE_MAX_LEN}"))
+                                    .small()
+                                    .color(count_color),
+                            );
+                        },
+                    );
+                });
+            });
 
         // Черновик зеркалится в состояние: расхождение буфера и
         // сохранённого текста — намерение UpdateDraft.
@@ -327,33 +370,6 @@ impl ChatScreen {
         let trimmed = self.draft_text.trim();
         let too_long = trimmed.chars().count() > MESSAGE_MAX_LEN;
         let can_send = snapshot.connected && !trimmed.is_empty() && !too_long;
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Enter — отправить, Shift+Enter — новая строка")
-                    .small()
-                    .color(theme::TEXT_WEAK),
-            );
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("Отправить").fill(theme::ACCENT))
-                    .clicked()
-                {
-                    send = true;
-                }
-                let count = self.draft_text.chars().count();
-                let count_color = if count > MESSAGE_MAX_LEN {
-                    theme::ERROR
-                } else {
-                    theme::TEXT_WEAK
-                };
-                ui.label(
-                    RichText::new(format!("{count}/{MESSAGE_MAX_LEN}"))
-                        .small()
-                        .color(count_color),
-                );
-            });
-        });
 
         if send && can_send {
             let user_id = snapshot.identity.as_ref().map(|id| id.user_id).unwrap_or(0);

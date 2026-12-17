@@ -21,8 +21,9 @@ use crate::di::ClientContainer;
 use crate::infrastructure::state::RepaintHook;
 use crate::ui::RuporApp;
 
-/// Размер окна по умолчанию.
-const WINDOW_SIZE: [f32; 2] = [720.0, 640.0];
+/// Размер окна по умолчанию (широкое: раскладка в духе Discord —
+/// полоса серверов, панель каналов, переписка, участники).
+const WINDOW_SIZE: [f32; 2] = [1100.0, 700.0];
 /// Минимальный размер окна.
 const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 560.0];
 

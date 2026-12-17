@@ -384,6 +384,7 @@ fn scenario_headset_switch_keeps_mute_and_call() {
         audio_controller,
         audio_service.clone(),
         settings.clone(),
+        Arc::new(client::apps::auth::repositories::MemoryCredentialsRepository::new()),
     );
 
     // 1. Подключение: сервер выдаёт сессию.
@@ -392,6 +393,7 @@ fn scenario_headset_switch_keeps_mute_and_call() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     transport.push_message(&ServerMessage::Ready {
         token: Some("token-1".into()),
@@ -497,6 +499,7 @@ fn change_password_command_reaches_network() {
         username: "anya".into(),
         password: "password123".into(),
         register: false,
+        remember: false,
     });
     harness.push_server(&ServerMessage::Ready {
         token: Some("token-1".into()),

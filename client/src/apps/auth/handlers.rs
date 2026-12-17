@@ -130,6 +130,11 @@ mod tests {
             audio: Arc::new(crate::apps::audio::CpalAudioController::new(Arc::new(
                 crate::apps::audio::backend::CpalBackend,
             ))),
+            // Учётные данные в памяти: обработчики ready/error к ним
+            // не обращаются (сохранение — в цикле сессии).
+            credentials: Arc::new(
+                crate::apps::auth::repositories::MemoryCredentialsRepository::new(),
+            ),
         }
     }
 

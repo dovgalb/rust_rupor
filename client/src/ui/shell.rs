@@ -27,12 +27,14 @@ pub struct RuporApp {
 }
 
 impl RuporApp {
-    /// Собрать оболочку из зависимостей контейнера.
+    /// Собрать оболочку из зависимостей контейнера. Сохранённые
+    /// учётные данные предзаполняют экран входа (адрес и имя;
+    /// автовход выполняет сетевой поток по файлу).
     pub fn new(container: ClientContainer) -> Self {
         Self {
             state: container.state,
             commands: container.commands,
-            auth: AuthView::new(),
+            auth: AuthView::with_account(container.saved_account.as_ref()),
             server: ServerScreen::new(),
             settings: SettingsScreen::new(container.audio_service, container.settings),
         }
@@ -84,8 +86,8 @@ mod tests {
     use protocol::VoiceMember;
 
     /// Размер окна, совпадающий с дефолтом клиента.
-    const WINDOW_WIDTH: f32 = 720.0;
-    const WINDOW_HEIGHT: f32 = 640.0;
+    const WINDOW_WIDTH: f32 = 1100.0;
+    const WINDOW_HEIGHT: f32 = 700.0;
 
     /// Часы с фиксированным временем: тесты оболочки не зависят от времени.
     struct FixedClock;
@@ -165,15 +167,16 @@ mod tests {
         input
     }
 
-    /// Кнопка «Настройки» в заголовке: самая левая BUTTON_BG-поверхность
-    /// в верхней части окна (справа от имени пользователя; остальные
-    /// кнопки заголовка — правее, центральные формы — акцентные).
-    fn header_settings_button_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
+    /// Кнопка «Настройки» в панели пользователя: самая левая
+    /// BUTTON_BG-поверхность в нижней части окна (кнопка «Выйти» —
+    /// правее; остальные кнопки заголовка — в верхней части, центральные
+    /// формы — акцентные).
+    fn user_panel_settings_button_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
         let mut best: Option<(f32, egui::Pos2)> = None;
         for clipped in &output.shapes {
             if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
                 if rect_shape.fill == crate::ui::theme::BUTTON_BG
-                    && rect_shape.rect.min.y < 60.0
+                    && rect_shape.rect.min.y > WINDOW_HEIGHT - 120.0
                     && best
                         .as_ref()
                         .is_none_or(|(x, _)| rect_shape.rect.min.x < *x)
@@ -329,6 +332,19 @@ mod tests {
         let mut screen = ServerScreen::new();
         screen.members_open = false;
         assert_eq!(screen.panel_visibility(false), (true, false));
+    }
+
+    #[test]
+    fn auth_view_prefills_saved_account_without_password() {
+        // Сохранённые учётные данные предзаполняют форму: адрес и имя
+        // подставлены, пароль — нет (секрет не попадает в UI).
+        use crate::apps::auth::models::SavedCredentials;
+        let saved = SavedCredentials::new("ws://saved/ws", "anya", "password123");
+        let view = crate::apps::auth::views::AuthView::with_account(Some(&saved));
+        assert_eq!(view.server, "ws://saved/ws");
+        assert_eq!(view.username, "anya");
+        assert!(view.password.is_empty());
+        assert!(view.remember);
     }
 
     #[test]
@@ -718,12 +734,15 @@ mod tests {
         main_with_open_channel(&mut app);
 
         let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
-        // Акцентная кнопка «Отправить» — узкая (кнопки разделов
-        // «Создать комнату» и др. во всю ширину колонки).
+        // Акцентная кнопка «Отправить» — в нижней части окна (поле
+        // ввода чата); иконки серверов в полосе слева акцент не
+        // используются, поэтому поиск ограничен нижней зоной.
         let mut send = None;
         for clipped in &output.shapes {
             if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape {
-                if rect_shape.fill == crate::ui::theme::ACCENT && rect_shape.rect.width() < 200.0 {
+                if rect_shape.fill == crate::ui::theme::ACCENT
+                    && rect_shape.rect.min.y > WINDOW_HEIGHT - 200.0
+                {
                     send = Some(rect_shape.rect.center());
                 }
             }
@@ -745,8 +764,9 @@ mod tests {
     }
 
     #[test]
-    fn header_settings_button_opens_settings_window() {
-        // Клик по кнопке «Настройки» рядом с профилем открывает окно.
+    fn user_panel_settings_button_opens_settings_window() {
+        // Клик по кнопке «Настройки» в панели пользователя (низ
+        // боковой панели каналов) открывает окно.
         let ctx = egui::Context::default();
         // Тема применяется: обычные кнопки рисуются цветом BUTTON_BG.
         crate::ui::theme::apply(&ctx);
@@ -761,7 +781,8 @@ mod tests {
 
         // Кадр 1: найти кнопку «Настройки».
         let output = ctx.run_ui(window_input(), |ui| app.draw(ui));
-        let center = header_settings_button_center(&output).expect("кнопка «Настройки» не найдена");
+        let center =
+            user_panel_settings_button_center(&output).expect("кнопка «Настройки» не найдена");
         output.drop_without_applying_deltas();
 
         // Кадр 2: клик — окно открывается в этом же кадре. Дельты

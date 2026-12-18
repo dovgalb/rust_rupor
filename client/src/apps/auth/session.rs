@@ -226,6 +226,7 @@ async fn run_session(
         }
     }
     let end = end.unwrap_or(SessionEnd::Disconnect);
+    eprintln!("[ws] сессия завершена: {end:?}");
 
     // 4. Итоги сессии: звук выключен, состояние — по причине
     // завершения (кто очищается, какой статус показать).

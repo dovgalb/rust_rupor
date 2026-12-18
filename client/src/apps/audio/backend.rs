@@ -9,7 +9,7 @@
 //! Правила колбэков (п. 6 этапа 09): в колбэках нет блокировок, аллокаций,
 //! форматирования ошибок, логов и сетевых вызовов — колбэки используют
 //! заранее выделенные стековые буферы и кольцевые буферы rtrb; ошибки
-//! потоков передаются рабочим потокам кодом ([`StreamErrorCode`]), текст
+//! потоков передаются без копирования через ограниченную очередь, текст
 //! печатает рабочий поток. Преобразования PCM и каналов
 //! выполняют чистые функции из [`convert`](super::convert).
 
@@ -23,67 +23,26 @@ use super::streams::AudioError;
 /// Стек: 4800 * 2 байта на буфер — безопасно для аудио-потока.
 pub const MAX_CALLBACK_SAMPLES: usize = 4_800;
 
-/// Код ошибки аудиопотока. Колбэк складывает код в атомик (без аллокаций
-/// и форматирования); рабочий поток забирает код и печатает текст.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum StreamErrorCode {
-    /// Устройство отключено или стало недоступно.
-    DeviceNotAvailable = 1,
-    /// Аудиосистема занята другим приложением.
-    DeviceBusy = 2,
-    /// Доступ запрещён (например, разрешение на микрофон в macOS).
-    PermissionDenied = 3,
-    /// Несовместимая конфигурация потока.
-    UnsupportedConfig = 4,
-    /// Прочая ошибка.
-    Other = 5,
+/// Сохраняем исходную категорию, включая Xrun, StreamInvalidated и BackendError.
+pub use cpal::ErrorKind as StreamErrorCode;
+
+/// События без остановки потока.
+pub(super) fn is_warning(code: StreamErrorCode) -> bool {
+    matches!(
+        code,
+        StreamErrorCode::Xrun | StreamErrorCode::DeviceChanged | StreamErrorCode::RealtimeDenied
+    )
 }
 
-impl StreamErrorCode {
-    /// Означает ли ошибка потерю устройства: передачу/воспроизведение
-    /// нужно остановить до явного выбора нового устройства.
-    pub fn is_lost(self) -> bool {
-        matches!(self, Self::DeviceNotAvailable | Self::PermissionDenied)
-    }
-
-    /// Человекочитаемый текст для рабочего потока.
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::DeviceNotAvailable => "устройство недоступно (отключено)",
-            Self::DeviceBusy => "аудиосистема занята",
-            Self::PermissionDenied => "доступ к устройству запрещён",
-            Self::UnsupportedConfig => "неподдерживаемая конфигурация потока",
-            Self::Other => "прочая ошибка",
-        }
-    }
-
-    /// Код для слота `AtomicU8` (0 — ошибки нет).
-    pub fn slot(self) -> u8 {
-        self as u8
-    }
-
-    /// Раскодировать слот; 0 (нет ошибки) и неизвестные значения — `None`.
-    pub fn from_slot(slot: u8) -> Option<Self> {
-        match slot {
-            1 => Some(Self::DeviceNotAvailable),
-            2 => Some(Self::DeviceBusy),
-            3 => Some(Self::PermissionDenied),
-            4 => Some(Self::UnsupportedConfig),
-            5 => Some(Self::Other),
-            _ => None,
-        }
-    }
-
-    fn from_cpal(kind: cpal::ErrorKind) -> Self {
-        match kind {
-            cpal::ErrorKind::DeviceNotAvailable => Self::DeviceNotAvailable,
-            cpal::ErrorKind::DeviceBusy => Self::DeviceBusy,
-            cpal::ErrorKind::PermissionDenied => Self::PermissionDenied,
-            cpal::ErrorKind::UnsupportedConfig => Self::UnsupportedConfig,
-            _ => Self::Other,
-        }
-    }
+/// При потере устройства или конфигурации требуется повторный выбор.
+pub(super) fn is_lost(code: StreamErrorCode) -> bool {
+    matches!(
+        code,
+        StreamErrorCode::DeviceNotAvailable
+            | StreamErrorCode::PermissionDenied
+            | StreamErrorCode::StreamInvalidated
+            | StreamErrorCode::HostUnavailable
+    )
 }
 
 /// Открытый поток: [`play`](AudioStream::play) запускает данные,
@@ -100,8 +59,8 @@ pub type CaptureCallback = Box<dyn FnMut(&[i16]) + Send>;
 /// (незаполненный остаток — тишина).
 pub type PlaybackCallback = Box<dyn FnMut(&mut [i16]) + Send>;
 
-/// Колбэк ошибки потока: получает код ошибки (в колбэке не форматируется).
-pub type ErrorCallback = Box<dyn Fn(StreamErrorCode) + Send>;
+/// Передаём ошибку вместе с сообщением драйвера, без форматирования в колбэке.
+pub type ErrorCallback = Box<dyn FnMut(cpal::Error) + Send>;
 
 /// Аппаратный слой: списки устройств и открытие потоков.
 ///
@@ -325,7 +284,7 @@ where
                     on_samples(&mono[..len]);
                 }
             },
-            move |error: cpal::Error| on_error(StreamErrorCode::from_cpal(error.kind())),
+            on_error,
             None,
         )
         .map_err(map_cpal_error)
@@ -349,7 +308,7 @@ fn build_output<T: cpal::SizedSample + cpal::FromSample<i16>>(
                     convert::write_interleaved(&mono[..frames], chunk, channels);
                 }
             },
-            move |error: cpal::Error| on_error(StreamErrorCode::from_cpal(error.kind())),
+            on_error,
             None,
         )
         .map_err(map_cpal_error)
@@ -421,26 +380,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn error_code_slots_round_trip() {
+    fn stream_loss_requires_reopening_but_warnings_do_not() {
+        assert!(is_lost(StreamErrorCode::DeviceNotAvailable));
+        assert!(is_lost(StreamErrorCode::PermissionDenied));
+        assert!(is_lost(StreamErrorCode::StreamInvalidated));
+        assert!(is_lost(StreamErrorCode::HostUnavailable));
+        assert!(!is_lost(StreamErrorCode::DeviceBusy));
+        assert!(!is_lost(StreamErrorCode::UnsupportedConfig));
+        assert!(!is_lost(StreamErrorCode::Other));
         for code in [
-            StreamErrorCode::DeviceNotAvailable,
-            StreamErrorCode::DeviceBusy,
-            StreamErrorCode::PermissionDenied,
-            StreamErrorCode::UnsupportedConfig,
-            StreamErrorCode::Other,
+            StreamErrorCode::Xrun,
+            StreamErrorCode::RealtimeDenied,
+            StreamErrorCode::DeviceChanged,
         ] {
-            assert_eq!(StreamErrorCode::from_slot(code.slot()), Some(code));
+            assert!(is_warning(code));
+            assert!(!is_lost(code));
         }
-        // 0 — слот «ошибки нет».
-        assert_eq!(StreamErrorCode::from_slot(0), None);
-    }
-
-    #[test]
-    fn lost_codes_are_disconnect_and_denied() {
-        assert!(StreamErrorCode::DeviceNotAvailable.is_lost());
-        assert!(StreamErrorCode::PermissionDenied.is_lost());
-        assert!(!StreamErrorCode::DeviceBusy.is_lost());
-        assert!(!StreamErrorCode::UnsupportedConfig.is_lost());
-        assert!(!StreamErrorCode::Other.is_lost());
     }
 }

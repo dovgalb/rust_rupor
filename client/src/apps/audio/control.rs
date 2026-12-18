@@ -418,7 +418,7 @@ impl AudioService for CpalAudioController {
 
     fn speaker_test(&self) -> bool {
         let mut preview = self.speaker_preview.lock().expect("audio lock");
-        if preview.as_ref().is_some_and(SpeakerPreview::failed) {
+        if preview.as_mut().is_some_and(SpeakerPreview::failed) {
             preview.take();
             self.runtime.set_test_tone(false);
         }
@@ -443,7 +443,11 @@ impl AudioService for CpalAudioController {
     }
 
     fn mic_preview_active(&self) -> bool {
-        self.preview.lock().expect("audio lock").is_some()
+        let mut preview = self.preview.lock().expect("audio lock");
+        if preview.as_ref().is_some_and(MicPreview::finished) {
+            preview.take();
+        }
+        preview.is_some()
     }
 
     fn start_mic_preview(&self) -> Result<(), AudioError> {
@@ -456,9 +460,10 @@ impl AudioService for CpalAudioController {
             return Err(AudioError::CaptureBusy);
         }
         let mut preview = self.preview.lock().expect("audio lock");
-        if preview.is_some() {
+        if preview.as_ref().is_some_and(|stream| !stream.finished()) {
             return Ok(()); // проверка уже идёт: идемпотентно
         }
+        preview.take();
         let selection = self.requested.lock().expect("audio lock").clone();
         self.runtime.set_input_level(0);
         *preview = Some(open_mic_preview(

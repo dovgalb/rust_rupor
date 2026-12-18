@@ -823,3 +823,41 @@ fn speaker_preview_stops_on_device_loss() {
     assert!(!fx.controller.speaker_test());
     assert_eq!(fx.backend.live_streams(), 0);
 }
+
+#[test]
+fn xrun_preserves_audio_and_invalidated_stream_requires_new_selection() {
+    let mut fx = Fixture::new(standard_inputs(), standard_outputs());
+    fx.controller.set_speaker_test(true).unwrap();
+    fx.backend.trigger_output_error(StreamErrorCode::Xrun);
+    assert!(fx.controller.speaker_test());
+    fx.start();
+    fx.backend.trigger_input_error(StreamErrorCode::Xrun);
+    fx.backend.feed_capture(&[1000; FRAME_SAMPLES]);
+    assert!(wait_frame(&mut fx.frames_rx, Duration::from_secs(2)).is_some());
+    assert!(!fx.controller.is_capture_lost());
+    fx.backend
+        .trigger_input_error(StreamErrorCode::StreamInvalidated);
+    wait_until(|| fx.controller.is_capture_lost(), Duration::from_secs(2));
+    assert!(fx.controller.is_running());
+}
+
+#[test]
+fn playback_uses_all_three_buffered_frames_during_packet_delay() {
+    let fx = Fixture::new(standard_inputs(), standard_outputs());
+    fx.start();
+    for packet in peer_packets(3) {
+        fx.controller.peer_frame(2, packet);
+    }
+    // После заполнения буфера входящих пакетов больше нет. Все три
+    // кадра должны дойти до выхода, включая два последних.
+    for _ in 0..3 {
+        let mut output = [0; FRAME_SAMPLES];
+        wait_until(
+            || {
+                fx.backend.pump_playback(&mut output);
+                output.iter().any(|&sample| sample != 0)
+            },
+            Duration::from_secs(1),
+        );
+    }
+}

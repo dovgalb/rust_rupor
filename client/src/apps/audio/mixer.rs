@@ -16,6 +16,7 @@ pub const JITTER_BUFFER_FRAMES: usize = 3;
 #[derive(Debug)]
 pub struct JitterBuffer {
     frames: VecDeque<Vec<i16>>,
+    playing: bool,
     /// Защита от неограниченного роста при медленном воспроизведении.
     max_frames: usize,
 }
@@ -24,6 +25,7 @@ impl JitterBuffer {
     pub fn new() -> Self {
         Self {
             frames: VecDeque::new(),
+            playing: false,
             max_frames: JITTER_BUFFER_FRAMES * 4,
         }
     }
@@ -35,15 +37,23 @@ impl JitterBuffer {
         self.frames.push_back(frame);
     }
 
-    /// Достать следующий кадр для воспроизведения.
-    ///
-    /// `None`, пока накоплено меньше [JITTER_BUFFER_FRAMES] кадров
-    /// (начальная задержка джиттер-буфера).
-    pub fn pop_playout(&mut self) -> Option<Vec<i16>> {
-        if self.frames.len() < JITTER_BUFFER_FRAMES {
-            return None;
+    pub(super) fn ready(&self) -> bool {
+        if self.playing {
+            !self.frames.is_empty()
+        } else {
+            self.frames.len() >= JITTER_BUFFER_FRAMES
         }
-        self.frames.pop_front()
+    }
+
+    /// Три кадра требуются только для старта. При запоздании пакета
+    /// проигрываем запас до конца, затем при необходимости копим заново.
+    pub fn pop_playout(&mut self) -> Option<Vec<i16>> {
+        self.playing = self.ready();
+        if self.playing {
+            self.frames.pop_front()
+        } else {
+            None
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -97,19 +107,19 @@ mod tests {
         buffer.push(vec![3; FRAME_SAMPLES]);
         // Накопилось 3 кадра — выходит первый.
         assert_eq!(buffer.pop_playout().expect("frame"), vec![1; FRAME_SAMPLES]);
-        // Осталось 2 — ждём пополнения (фиксированный буфер 60 мс).
-        assert!(buffer.pop_playout().is_none());
-
+        // Пакет задержался на два кадра, воспроизведение продолжается.
+        assert_eq!(buffer.pop_playout().unwrap(), vec![2; FRAME_SAMPLES]);
+        assert_eq!(buffer.pop_playout().unwrap(), vec![3; FRAME_SAMPLES]);
         buffer.push(vec![4; FRAME_SAMPLES]);
-        assert_eq!(buffer.pop_playout().expect("frame"), vec![2; FRAME_SAMPLES]);
-        assert!(buffer.pop_playout().is_none());
+        assert_eq!(buffer.pop_playout().unwrap(), vec![4; FRAME_SAMPLES]);
 
-        // Устойчивый режим: один кадр приходит — один уходит.
+        // После реального опустошения снова нужна начальная задержка.
+        assert!(buffer.pop_playout().is_none());
         buffer.push(vec![5; FRAME_SAMPLES]);
         buffer.push(vec![6; FRAME_SAMPLES]);
-        assert_eq!(buffer.pop_playout().expect("frame"), vec![3; FRAME_SAMPLES]);
-        assert_eq!(buffer.pop_playout().expect("frame"), vec![4; FRAME_SAMPLES]);
         assert!(buffer.pop_playout().is_none());
+        buffer.push(vec![7; FRAME_SAMPLES]);
+        assert_eq!(buffer.pop_playout().unwrap(), vec![5; FRAME_SAMPLES]);
     }
 
     #[test]

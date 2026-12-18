@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use axum::Router;
 
 pub use di::ServerContainer;
@@ -39,6 +40,13 @@ pub async fn serve(container: Arc<ServerContainer>, bind_addr: SocketAddr) {
             // Нарушение — ошибка конфигурации/окружения, а не рантайм-состояние.
             panic!("failed to bind {bind_addr}: {e}");
         });
+    // Короткие кадры голоса должны уходить каждые 20 мс даже при
+    // значительном времени ожидания подтверждения предыдущего сегмента.
+    let listener = listener.tap_io(|tcp| {
+        if let Err(error) = tcp.set_nodelay(true) {
+            tracing::warn!(%error, "failed to enable TCP_NODELAY");
+        }
+    });
     tracing::info!(%bind_addr, "server listening");
     axum::serve(
         listener,

@@ -19,16 +19,17 @@
 //!   нового устройства; воспроизведение продолжается.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use protocol::audio::FRAME_SAMPLES;
+use protocol::audio::{FRAME_DURATION_MS, FRAME_SAMPLES};
 use protocol::frame;
 
 use super::backend::{
-    AudioBackend, AudioStream, ErrorCallback, StreamErrorCode, MAX_CALLBACK_SAMPLES,
+    is_lost, is_warning, AudioBackend, AudioStream, ErrorCallback, StreamErrorCode,
+    MAX_CALLBACK_SAMPLES,
 };
 use super::codec::{self, AudioCodec, CodecError};
 use super::devices::{
@@ -47,8 +48,8 @@ const RING_SAMPLES: usize = 48_000;
 /// Интервал опроса пустого кольца энкодером (кольцо rtrb не блокирующее).
 const ENCODER_POLL: Duration = Duration::from_millis(1);
 
-/// Тик миксера: один кадр (20 мс) за итерацию.
-const MIXER_TICK: Duration = Duration::from_millis(20);
+/// Просыпаемся раньше, чем устройство успеет забрать оставшийся кадр.
+const MIXER_POLL: Duration = Duration::from_millis(3);
 
 /// Интервал «говорит» для подсветки в UI.
 pub const SPEAKING_WINDOW_MS: u128 = 1_000;
@@ -102,13 +103,13 @@ pub struct SessionParams<'a> {
     pub runtime: Arc<AudioRuntime>,
 }
 
-/// Буфер и слот ошибки принадлежат конкретной попытке открытия.
+/// Буфер и очередь ошибок принадлежат конкретной попытке открытия.
 /// После отказа драйвера следующая попытка получает чистые буферы.
 struct StartedStream<T> {
     stream: Box<dyn AudioStream>,
     rate: u32,
     buffer: T,
-    error: Arc<AtomicU8>,
+    error: StreamErrors,
 }
 
 /// Группируем дискретные частоты без превращения их в сплошной диапазон.
@@ -159,9 +160,7 @@ fn start_stream<T>(
     // Ограничиваем число повторов на драйверах с сотнями комбинаций.
     const MAX_ATTEMPTS: usize = 16;
     for plan in plans.iter().take(MAX_ATTEMPTS) {
-        let error = Arc::new(AtomicU8::new(0));
-        let slot = error.clone();
-        let callback = Box::new(move |code| store_first_error(&slot, code));
+        let (error, callback) = StreamErrors::new(name);
         let mut stage = "открытие";
         let result = open(plan, callback).and_then(|(stream, buffer)| {
             stage = "запуск";
@@ -241,12 +240,11 @@ pub(super) struct SpeakerPreview(StartedStream<()>);
 
 impl SpeakerPreview {
     /// Опрос из интерфейса, чтобы не писать в лог из колбэка CPAL.
-    pub(super) fn failed(&self) -> bool {
-        if let Some(code) = take_error_code(&self.0.error) {
-            eprintln!("[audio] выход (проверка): {}", code.text());
-            return true;
-        }
-        false
+    pub(super) fn failed(&mut self) -> bool {
+        self.0
+            .error
+            .poll("выход (проверка)")
+            .is_some_and(|code| !is_warning(code))
     }
 }
 
@@ -448,6 +446,12 @@ pub struct MicPreview {
     stop: Arc<AtomicBool>,
 }
 
+impl MicPreview {
+    pub(super) fn finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
 impl Drop for MicPreview {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -489,15 +493,91 @@ pub fn open_mic_preview(
     })
 }
 
-/// Сложить первую ошибку потока в слот: колбэк не блокируется и не
-/// аллоцирует (атомарный CAS); текст печатает рабочий поток.
-fn store_first_error(slot: &AtomicU8, code: StreamErrorCode) {
-    let _ = slot.compare_exchange(0, code.slot(), Ordering::Relaxed, Ordering::Relaxed);
+/// В очереди остаётся исходное сообщение ОС. Одно место резервируем
+/// под потерю устройства даже при серии предупреждений о пропусках.
+struct StreamErrors {
+    name: String,
+    queue: rtrb::Consumer<cpal::Error>,
+    xruns: u64,
 }
 
-/// Забрать код ошибки потока из слота (0 — ошибки нет). Рабочий поток.
-fn take_error_code(slot: &AtomicU8) -> Option<StreamErrorCode> {
-    StreamErrorCode::from_slot(slot.swap(0, Ordering::Relaxed))
+impl StreamErrors {
+    fn new(name: &str) -> (Self, ErrorCallback) {
+        let (mut tx, queue) = rtrb::RingBuffer::new(8);
+        let callback = Box::new(move |error: cpal::Error| {
+            if is_lost(error.kind()) || tx.slots() > 1 {
+                let _ = tx.push(error);
+            }
+        });
+        (
+            Self {
+                name: name.into(),
+                queue,
+                xruns: 0,
+            },
+            callback,
+        )
+    }
+
+    /// Вызывается вне колбэка. Первое предупреждение не должно скрывать
+    /// потерю устройства из следующего события.
+    fn poll(&mut self, direction: &str) -> Option<StreamErrorCode> {
+        let mut result = None;
+        for _ in 0..self.queue.slots() {
+            let Ok(error) = self.queue.pop() else { break };
+            let code = error.kind();
+            if code == StreamErrorCode::Xrun {
+                self.xruns += 1;
+                if self.xruns.is_power_of_two() {
+                    eprintln!(
+                        "[audio] {direction} {:?}, CPAL Xrun, разрывов потока={}: {error}",
+                        self.name, self.xruns
+                    );
+                }
+            } else {
+                eprintln!(
+                    "[audio] {direction} {:?}, CPAL {code:?}: {error}",
+                    self.name
+                );
+            }
+            if result.is_none_or(is_warning) || is_lost(code) {
+                result = Some(code);
+            }
+        }
+        result
+    }
+}
+
+/// Отличаем отсутствие данных драйвера от тишины в поступающих сэмплах.
+struct CaptureMonitor {
+    last_data: Instant,
+    receiving: bool,
+    stalled: bool,
+}
+
+impl CaptureMonitor {
+    fn new() -> Self {
+        Self {
+            last_data: Instant::now(),
+            receiving: false,
+            stalled: false,
+        }
+    }
+
+    fn observe(&mut self, has_samples: bool) {
+        if has_samples {
+            if !self.receiving {
+                eprintln!("[audio] микрофон: поступают аудиоданные");
+            }
+            self.last_data = Instant::now();
+            self.receiving = true;
+            self.stalled = false;
+        } else if !self.stalled && self.last_data.elapsed() >= Duration::from_secs(2) {
+            eprintln!("[audio] микрофон: более 2 с нет данных от устройства");
+            self.stalled = true;
+            self.receiving = false;
+        }
+    }
 }
 
 /// Разделяемое состояние потока-энкодера: флаги сессии и подсистемы.
@@ -505,7 +585,7 @@ struct EncoderContext {
     stop: Arc<AtomicBool>,
     mute: Arc<AtomicBool>,
     runtime: Arc<AudioRuntime>,
-    input_error: Arc<AtomicU8>,
+    input_error: StreamErrors,
 }
 
 /// Поток-энкодер: кадры 20 мс из кольца → усиление → Opus → заголовок → сеть.
@@ -516,7 +596,7 @@ struct EncoderContext {
 /// микрофона останавливает передачу (кадры не кодируются), уровень
 /// обнуляется.
 fn encoder_loop(
-    context: EncoderContext,
+    mut context: EncoderContext,
     user_id: u64,
     mut capture_cons: rtrb::Consumer<i16>,
     input_rate: u32,
@@ -537,16 +617,15 @@ fn encoder_loop(
     let mut pcm: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 2);
     let mut seq: u32 = 0;
 
+    let mut monitor = CaptureMonitor::new();
     'outer: while !context.stop.load(Ordering::Relaxed) {
-        // Ошибки потока приходят рабочему потоку кодом, не колбэком.
-        if let Some(code) = take_error_code(&context.input_error) {
-            if code.is_lost() {
-                // Выбранный микрофон потерян: передача остановлена до
-                // явного выбора нового устройства.
+        if let Some(code) = context.input_error.poll("микрофон") {
+            if is_lost(code) {
                 context.runtime.set_capture_lost(true);
                 context.runtime.set_input_level(0);
+            } else if code != StreamErrorCode::Xrun || context.input_error.xruns.is_power_of_two() {
+                monitor.receiving = false;
             }
-            eprintln!("[audio] микрофон: {}", code.text());
         }
         if context.runtime.capture_lost() {
             // Передача остановлена: кольцо заполняется, кадры отбрасываются
@@ -556,6 +635,7 @@ fn encoder_loop(
             continue;
         }
         let (filled, _) = capture_cons.pop_partial_slice(&mut hardware);
+        monitor.observe(!filled.is_empty());
         if filled.is_empty() {
             thread::sleep(ENCODER_POLL);
             continue;
@@ -597,8 +677,8 @@ struct PeerSlot {
     jitter: JitterBuffer,
 }
 
-/// Поток-миксер: тик 20 мс — вычит события пиров, декодирует кадры,
-/// смешивает и кладёт микс в кольцо воспроизведения. Микс всегда в
+/// Микшер пополняет кольцо по мере потребления звука устройством.
+/// Длительность кадра задаётся частотой вывода. Микс всегда в
 /// контрактной частоте (48 kHz); если железо играет на другой частоте,
 /// микс ресемплится перед записью в кольцо. Включённая локальная
 /// проверка динамиков заменяет микс тестовым сигналом: тон идёт только
@@ -606,7 +686,7 @@ struct PeerSlot {
 fn mixer_loop(
     stop: Arc<AtomicBool>,
     runtime: Arc<AudioRuntime>,
-    output_error: Arc<AtomicU8>,
+    mut output_error: StreamErrors,
     events_rx: std::sync::mpsc::Receiver<AudioEvent>,
     output_rate: u32,
     mut playback_prod: rtrb::Producer<i16>,
@@ -615,20 +695,17 @@ fn mixer_loop(
     let resample = output_rate != contract_rate;
     let mut resampler = LinearResampler::new(contract_rate, output_rate);
     let mut resampled: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES);
-    // За один тик выход потребляет 20 мс на своей частоте.
-    let mut tone_buffer = vec![0i16; (output_rate / 50) as usize];
+    let output_frame = (u64::from(output_rate) * FRAME_DURATION_MS / 1000) as usize;
+    let mut tone_buffer = vec![0i16; output_frame];
+    let mut starts = 0u64;
+    let mut decode_errors = 0u64;
     let mut tone: Option<ToneGenerator> = None;
     let mut slots: HashMap<u64, PeerSlot> = HashMap::new();
     let mut decode_buf = vec![0i16; codec::DECODE_BUFFER_SAMPLES];
 
     while !stop.load(Ordering::Relaxed) {
-        if let Some(code) = take_error_code(&output_error) {
-            if code.is_lost() {
-                // Устройство вывода потеряно: воспроизведение остановлено,
-                // звонок жив до явного выбора нового устройства.
-                runtime.set_output_lost(true);
-            }
-            eprintln!("[audio] воспроизведение: {}", code.text());
+        if output_error.poll("воспроизведение").is_some_and(is_lost) {
+            runtime.set_output_lost(true);
         }
         // 1. События сети (неблокирующий вычит).
         while let Ok(event) = events_rx.try_recv() {
@@ -657,7 +734,12 @@ fn mixer_loop(
                         }
                         // Пакет другого размера или битый — пропускаем
                         // (payload не логируется по ТЗ).
-                        Ok(_) | Err(_) => {}
+                        Ok(_) | Err(_) => {
+                            decode_errors += 1;
+                            if decode_errors.is_power_of_two() {
+                                eprintln!("[audio] приём: отброшено некорректных кадров Opus={decode_errors}");
+                            }
+                        }
                     }
                 }
                 AudioEvent::PeerLeft { user_id } => {
@@ -669,8 +751,15 @@ fn mixer_loop(
             }
         }
 
-        // 2. Тик: локальная проверка динамиков или по одному кадру
-        //    на участника.
+        // Держим в кольце от одного до двух кадров. Время декодирования
+        // и погрешность sleep не прибавляются к длительности каждого кадра.
+        let queued = RING_SAMPLES - playback_prod.slots();
+        if queued > output_frame {
+            thread::sleep(MIXER_POLL);
+            continue;
+        }
+
+        // 2. Локальная проверка динамиков или по одному кадру на участника.
         if runtime.test_tone() {
             if tone.is_none() {
                 tone = Some(ToneGenerator::new(output_rate));
@@ -680,38 +769,53 @@ fn mixer_loop(
             }
             // Усиление выхода с защитой от перегрузки.
             apply_gain_percent(&mut tone_buffer, runtime.output_gain());
-            let _ = playback_prod.push_entire_slice(&tone_buffer);
-            thread::sleep(MIXER_TICK);
+            if playback_prod.push_entire_slice(&tone_buffer).is_err() || tone_buffer.is_empty() {
+                thread::sleep(MIXER_POLL);
+            }
             continue;
         }
         tone = None;
 
+        // Если в кольце ещё звучит предыдущий кадр, у нового пакета
+        // есть время дойти. Не начинаем буферизацию повторно раньше срока.
+        if queued > 0 && !slots.values().any(|slot| slot.jitter.ready()) {
+            thread::sleep(MIXER_POLL);
+            continue;
+        }
         let mut frames: Vec<Vec<i16>> = Vec::new();
         for slot in slots.values_mut() {
             if let Some(frame) = slot.jitter.pop_playout() {
                 frames.push(frame);
             }
         }
-        if !frames.is_empty() {
-            let refs: Vec<&[i16]> = frames.iter().map(|f| f.as_slice()).collect();
-            let mut mixed = mix(&refs);
-            let target: &mut [i16] = if resample {
-                resampled.clear();
-                resampler.process(&mixed, &mut resampled);
-                &mut resampled
-            } else {
-                &mut mixed
-            };
-            // Усиление выхода с защитой от перегрузки.
-            apply_gain_percent(target, runtime.output_gain());
-            // Кольцо переполнено (отставание воспроизведения) — кадр
-            // отбрасывается целиком.
-            if !target.is_empty() {
-                let _ = playback_prod.push_entire_slice(target);
-            }
+        if frames.is_empty() {
+            thread::sleep(MIXER_POLL);
+            continue;
         }
-
-        thread::sleep(MIXER_TICK);
+        if queued == 0 {
+            if starts.is_power_of_two() {
+                eprintln!(
+                    "[audio] воспроизведение: возобновление после пустого буфера, пауз={starts}"
+                );
+            }
+            starts += 1;
+        }
+        let refs: Vec<&[i16]> = frames.iter().map(|f| f.as_slice()).collect();
+        let mut mixed = mix(&refs);
+        let target: &mut [i16] = if resample {
+            resampled.clear();
+            resampler.process(&mixed, &mut resampled);
+            &mut resampled
+        } else {
+            &mut mixed
+        };
+        // Усиление выхода с защитой от перегрузки.
+        apply_gain_percent(target, runtime.output_gain());
+        // Кольцо переполнено (отставание воспроизведения) — кадр
+        // отбрасывается целиком.
+        if !target.is_empty() {
+            let _ = playback_prod.push_entire_slice(target);
+        }
     }
 }
 
@@ -719,19 +823,42 @@ fn mixer_loop(
 fn preview_loop(
     stop: Arc<AtomicBool>,
     runtime: Arc<AudioRuntime>,
-    input_error: Arc<AtomicU8>,
+    mut input_error: StreamErrors,
     mut capture_cons: rtrb::Consumer<i16>,
 ) {
     let mut buffer = [0i16; MAX_CALLBACK_SAMPLES];
     while !stop.load(Ordering::Relaxed) {
-        if let Some(code) = take_error_code(&input_error) {
+        if input_error.poll("микрофон (проверка)").is_some_and(is_lost) {
             runtime.set_input_level(0);
-            eprintln!("[audio] микрофон (проверка): {}", code.text());
+            return;
         }
         let (filled, _) = capture_cons.pop_partial_slice(&mut buffer);
         if !filled.is_empty() {
             runtime.set_input_level(peak_level(filled));
         }
         thread::sleep(ENCODER_POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_preserve_driver_message_and_reserve_space_for_device_loss() {
+        let (mut errors, mut report) = StreamErrors::new("USB");
+        let original =
+            cpal::Error::with_message(StreamErrorCode::BackendError, "test driver message");
+        report(original.clone());
+        assert_eq!(errors.queue.pop().unwrap(), original);
+        for _ in 0..20 {
+            report(StreamErrorCode::Xrun.into());
+        }
+        report(StreamErrorCode::StreamInvalidated.into());
+        assert_eq!(
+            errors.poll("микрофон"),
+            Some(StreamErrorCode::StreamInvalidated)
+        );
+        assert_eq!(errors.poll("микрофон"), None);
     }
 }

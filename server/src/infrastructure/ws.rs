@@ -138,7 +138,12 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
         session_token: presented_token.or(outcome.token),
         out_tx: out_tx.clone(),
     };
-    tracing::info!(user_id = ctx.user_id, "client connected");
+    tracing::info!(
+        user_id = ctx.user_id,
+        generation = ctx.generation,
+        replaced = connection.replaced_existing,
+        "client connected"
+    );
 
     // Периодическая проверка сессии: «молчащий» сокет (в том числе
     // голосовой) закрывается при истечении или отзыве сессии.
@@ -151,9 +156,9 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
     // сессии — в одном select!; исходящие кадры копятся в `outgoing`
     // и отправляются после него, чтобы не конфликтовать заимствованием
     // с `ws.next()`.
-    loop {
+    let reason = loop {
         let mut outgoing: Vec<Message> = Vec::new();
-        let mut close = false;
+        let mut close = None;
 
         tokio::select! {
             incoming = ws.next() => {
@@ -169,11 +174,11 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
                                         route(&container, &ctx, msg).await;
                                     outgoing.extend(responses.into_iter().map(text_message));
                                     if should_close {
-                                        close = true;
+                                        close = Some("command");
                                     }
                                 } else {
                                     outgoing.push(error_message(ErrorCode::SessionExpired));
-                                    close = true;
+                                    close = Some("session_expired");
                                 }
                             }
                             Err(_) => {
@@ -184,9 +189,13 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
                     Some(Ok(Message::Binary(frame))) => {
                         container.audio.on_frame(&ctx, frame.to_vec());
                     }
-                    Some(Ok(Message::Close(_))) | None => close = true,
+                    Some(Ok(Message::Close(_))) => close = Some("peer_close"),
+                    None => close = Some("end_of_stream"),
                     Some(Ok(_)) => {}
-                    Some(Err(_)) => close = true,
+                    Some(Err(error)) => {
+                        tracing::warn!(generation = ctx.generation, %error, "websocket read failed");
+                        close = Some("read_error");
+                    }
                 }
             }
             out = out_rx.recv() => {
@@ -202,7 +211,7 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
                         // закрывается — клиент показывает причину.
                         outgoing.push(error_message(ErrorCode::SessionReplaced));
                         outgoing.push(Message::Close(None));
-                        close = true;
+                        close = Some("session_replaced");
                     }
                     None => {}
                 }
@@ -210,24 +219,30 @@ async fn handle_socket(socket: WebSocket, container: Arc<ServerContainer>, ip: I
             _ = recheck.tick() => {
                 if !session_is_active(&container, &ctx).await {
                     outgoing.push(error_message(ErrorCode::SessionExpired));
-                    close = true;
+                    close = Some("session_expired");
                 }
             }
         }
 
         for message in outgoing {
-            if ws.send(message).await.is_err() {
-                close = true;
+            if let Err(error) = ws.send(message).await {
+                tracing::warn!(generation = ctx.generation, %error, "websocket send failed");
+                close = Some("send_error");
                 break;
             }
         }
-        if close {
-            break;
+        if let Some(reason) = close {
+            break reason;
         }
-    }
+    };
 
     detach_connection(&container, &connection, ctx.user_id);
-    tracing::info!(user_id = ctx.user_id, "client disconnected");
+    tracing::info!(
+        user_id = ctx.user_id,
+        generation = ctx.generation,
+        reason,
+        "client disconnected"
+    );
 }
 
 /// Считается ли ошибка аутентификации неудачной попыткой для рейт-лимита.

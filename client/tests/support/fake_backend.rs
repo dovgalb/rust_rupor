@@ -127,8 +127,8 @@ impl FakeBackend {
 
     /// Потеря устройства: рабочий поток сессии получит этот код.
     pub fn trigger_input_error(&self, code: StreamErrorCode) {
-        if let Some(cb) = self.input_error_cb.lock().expect("input error cb").as_ref() {
-            cb(code);
+        if let Some(cb) = self.input_error_cb.lock().expect("input error cb").as_mut() {
+            cb(code.into());
         }
     }
 
@@ -137,9 +137,9 @@ impl FakeBackend {
             .output_error_cb
             .lock()
             .expect("output error cb")
-            .as_ref()
+            .as_mut()
         {
-            cb(code);
+            cb(code.into());
         }
     }
 

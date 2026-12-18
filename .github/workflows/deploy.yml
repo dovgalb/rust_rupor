@@ -1,0 +1,80 @@
+# Автоматический деплой на VPS при пуше в master.
+#
+# Схема: сборка релизного бинарника на раннере GitHub (glibc 2.39 —
+# совпадает с glibc сервера AlmaLinux 10), затем доставка бинарника
+# на сервер по SSH и перезапуск сервиса rupor-server.
+# На самом сервере ничего собирается не нужно.
+#
+# Обязательный секрет репозитория: VPS_SSH_KEY — приватный ключ ed25519
+# для пользователя rupor@109.248.168.81 (публичный ключ лежит в
+# /home/rupor/.ssh/authorized_keys на сервере).
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# Деплои не должны идти параллельно: новый запуск становится в очередь.
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Кэш cargo
+        uses: Swatinem/rust-cache@v2
+
+      # sqlx линкуется с системным SQLite (без bundled-фичи).
+      - name: Установка libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - name: Сборка сервера
+        run: cargo build --release --locked -p rast_rupor_server
+
+      - name: Загрузка артефакта
+        uses: actions/upload-artifact@v4
+        with:
+          name: rast_rupor_server-linux
+          path: target/release/rast_rupor_server
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Скачивание артефакта
+        uses: actions/download-artifact@v4
+        with:
+          name: rast_rupor_server-linux
+          path: dist
+
+      - name: Доставка бинарника и перезапуск сервиса
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 109.248.168.81 >> ~/.ssh/known_hosts
+          scp -i ~/.ssh/id_ed25519 dist/rast_rupor_server rupor@109.248.168.81:/opt/rupor/rast_rupor_server.new
+          # Атомарная замена бинарника, перезапуск и проверка живости:
+          # обычный HTTP-запрос к /ws должен вернуть 400 (сервер ждёт WebSocket-upgrade).
+          ssh -i ~/.ssh/id_ed25519 rupor@109.248.168.81 'set -euo pipefail
+          mv /opt/rupor/rast_rupor_server.new /opt/rupor/rast_rupor_server
+          chmod 755 /opt/rupor/rast_rupor_server
+          sudo /usr/bin/systemctl restart rupor-server
+          code=""
+          for _ in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/ws || true)
+            [ "$code" = "400" ] && break
+            sleep 2
+          done
+          echo "GET /ws -> $code (ожидается 400)"
+          [ "$code" = "400" ]'

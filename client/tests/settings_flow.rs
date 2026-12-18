@@ -341,7 +341,7 @@ fn cancel_stops_checks_and_restores_values() {
     let backend = Arc::new(FakeBackend::new(inputs, outputs));
     let audio: Arc<dyn AudioService> = Arc::new(CpalAudioController::new(backend));
     let service = SettingsService::new(audio.clone(), Arc::new(MemorySettingsRepository::new()));
-    audio.set_speaker_test(true);
+    audio.set_speaker_test(true).unwrap();
     audio.start_mic_preview().expect("проверка микрофона");
 
     let current = service.cancel();
@@ -448,7 +448,7 @@ fn scenario_headset_switch_keeps_mute_and_call() {
 
     // 5. Проверка динамиков: тон только в вывод, пакетов в сеть нет,
     // mute не снят.
-    audio_service.set_speaker_test(true);
+    audio_service.set_speaker_test(true).unwrap();
     std::thread::sleep(Duration::from_millis(150));
     assert!(
         transport.binary_frames().is_empty(),

@@ -184,7 +184,7 @@ impl SettingsService {
     /// не затрагиваются.
     pub fn cancel(&self) -> AudioSettings {
         self.audio.stop_mic_preview();
-        self.audio.set_speaker_test(false);
+        let _ = self.audio.set_speaker_test(false);
         self.current()
     }
 }
@@ -315,8 +315,9 @@ mod tests {
         fn speaker_test(&self) -> bool {
             *self.speaker_test.lock().expect("test")
         }
-        fn set_speaker_test(&self, on: bool) {
+        fn set_speaker_test(&self, on: bool) -> Result<(), AudioError> {
             *self.speaker_test.lock().expect("test") = on;
+            Ok(())
         }
         fn mic_preview_active(&self) -> bool {
             *self.preview.lock().expect("preview")
@@ -521,7 +522,7 @@ mod tests {
     #[test]
     fn cancel_stops_local_checks_and_returns_current() {
         let (service, audio, _) = standard_service();
-        audio.set_speaker_test(true);
+        audio.set_speaker_test(true).unwrap();
         audio.start_mic_preview().expect("проверка");
         audio.set_input_gain(130);
         let current = service.cancel();

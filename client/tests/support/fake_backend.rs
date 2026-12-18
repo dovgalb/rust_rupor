@@ -53,6 +53,8 @@ impl AudioStream for FakeStream {
 pub struct FakeBackend {
     inputs: Mutex<Vec<DeviceEntry>>,
     outputs: Mutex<Vec<DeviceEntry>>,
+    outputs_on_capture: Mutex<Option<Vec<DeviceEntry>>>,
+    rejected_rates: Mutex<HashMap<String, u32>>,
     live: Arc<AtomicUsize>,
     failures: Mutex<HashMap<String, FakeFailure>>,
     /// Планы открытых потоков (идентификатор устройства, конфигурация):
@@ -69,6 +71,8 @@ impl FakeBackend {
         Self {
             inputs: Mutex::new(inputs),
             outputs: Mutex::new(outputs),
+            outputs_on_capture: Mutex::new(None),
+            rejected_rates: Mutex::new(HashMap::new()),
             live: Arc::new(AtomicUsize::new(0)),
             failures: Mutex::new(HashMap::new()),
             opened_plans: Mutex::new(Vec::new()),
@@ -86,6 +90,17 @@ impl FakeBackend {
     /// Заменить список устройств: имитация отключения гарнитуры.
     pub fn set_inputs(&self, entries: Vec<DeviceEntry>) {
         *self.inputs.lock().expect("inputs") = entries;
+    }
+
+    pub fn change_outputs_on_capture(&self, outputs: Vec<DeviceEntry>) {
+        *self.outputs_on_capture.lock().unwrap() = Some(outputs);
+    }
+
+    pub fn reject_rate(&self, device_id: &str, rate: u32) {
+        self.rejected_rates
+            .lock()
+            .unwrap()
+            .insert(device_id.into(), rate);
     }
 
     pub fn fail_open(&self, device_id: &str, failure: FakeFailure) {
@@ -167,10 +182,16 @@ impl AudioBackend for FakeBackend {
         if let Some(failure) = self.failure_for(&device.id) {
             return Err(failure.into());
         }
+        if self.rejected_rates.lock().unwrap().get(&device.id) == Some(&plan.rate) {
+            return Err(AudioError::UnsupportedFormat);
+        }
         self.opened_plans
             .lock()
             .expect("plans")
             .push((device.id.clone(), *plan));
+        if let Some(outputs) = self.outputs_on_capture.lock().unwrap().take() {
+            *self.outputs.lock().unwrap() = outputs;
+        }
         *self.capture_cb.lock().expect("capture cb") = Some(on_samples);
         *self.input_error_cb.lock().expect("input error cb") = Some(on_error);
         self.live.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +209,9 @@ impl AudioBackend for FakeBackend {
     ) -> Result<Box<dyn AudioStream>, AudioError> {
         if let Some(failure) = self.failure_for(&device.id) {
             return Err(failure.into());
+        }
+        if self.rejected_rates.lock().unwrap().get(&device.id) == Some(&plan.rate) {
+            return Err(AudioError::UnsupportedFormat);
         }
         self.opened_plans
             .lock()

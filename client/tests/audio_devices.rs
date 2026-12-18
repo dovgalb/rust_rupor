@@ -324,6 +324,100 @@ fn different_rates_resample_to_contract() {
     assert!(!payload.is_empty());
 }
 
+#[test]
+fn separate_usb_microphone_and_surround_headphones_use_independent_plans() {
+    let mut inputs = standard_inputs();
+    let mut outputs = standard_outputs();
+    inputs[1].ranges = vec![ConfigRange {
+        format: WireFormat::I24,
+        channels: 4,
+        min_rate: 16_000,
+        max_rate: 16_000,
+    }];
+    outputs[1].ranges = vec![ConfigRange {
+        format: WireFormat::I32,
+        channels: 8,
+        min_rate: 48_000,
+        max_rate: 96_000,
+    }];
+    let mut fx = Fixture::new(inputs, outputs);
+    fx.controller
+        .apply_selection(DeviceSelection {
+            input: DeviceChoice::Device("mic-b".into()),
+            output: DeviceChoice::Device("spk-b".into()),
+        })
+        .unwrap();
+    fx.start();
+    let input = fx.backend.last_plan_for("mic-b").unwrap();
+    let output = fx.backend.last_plan_for("spk-b").unwrap();
+    assert_eq!(
+        (input.rate, input.channels, input.format),
+        (16_000, 4, WireFormat::I24)
+    );
+    assert_eq!(
+        (output.rate, output.channels, output.format),
+        (48_000, 8, WireFormat::I32)
+    );
+    fx.backend.feed_capture(&[1000; 640]);
+    assert!(wait_frame(&mut fx.frames_rx, Duration::from_secs(2)).is_some());
+    fx.controller.stop();
+    assert_eq!(fx.backend.live_streams(), 0);
+}
+
+#[test]
+fn bluetooth_output_is_resolved_after_microphone_profile_switch() {
+    let fx = Fixture::new(
+        standard_inputs(),
+        vec![stereo_output_device("bt", "Stereo")],
+    );
+    let mut hands_free = output_device("bt", "Hands-Free", true);
+    hands_free.default_rate = 16_000;
+    hands_free.ranges[0].min_rate = 16_000;
+    hands_free.ranges[0].max_rate = 16_000;
+    fx.backend.change_outputs_on_capture(vec![hands_free]);
+    fx.start();
+    let output = fx.backend.last_plan_for("bt").unwrap();
+    assert_eq!((output.rate, output.channels), (16_000, 1));
+    assert_eq!(
+        fx.controller.active_devices().output.unwrap().name,
+        "Hands-Free"
+    );
+}
+
+#[test]
+fn rejected_rate_retries_same_device_for_preview_and_call() {
+    let mut inputs = standard_inputs();
+    let mut outputs = standard_outputs();
+    for device in [&mut inputs[0], &mut outputs[0]] {
+        device.default_rate = 44_100;
+        device.ranges[0].min_rate = 44_100;
+    }
+    let fx = Fixture::new(inputs, outputs);
+    fx.backend.reject_rate("mic-a", 48_000);
+    fx.backend.reject_rate("spk-a", 48_000);
+    fx.controller.start_mic_preview().unwrap();
+    assert_eq!(fx.backend.last_plan_for("mic-a").unwrap().rate, 44_100);
+    fx.start();
+    assert!(!fx.controller.mic_preview_active());
+    assert_eq!(fx.backend.live_streams(), 2);
+    assert_eq!(fx.backend.last_plan_for("mic-a").unwrap().rate, 44_100);
+    assert_eq!(fx.backend.last_plan_for("spk-a").unwrap().rate, 44_100);
+    fx.controller.stop();
+    assert_eq!(fx.backend.live_streams(), 0);
+}
+
+#[test]
+fn exhausted_output_formats_release_input_without_switching_devices() {
+    let fx = Fixture::new(standard_inputs(), standard_outputs());
+    fx.backend.reject_rate("spk-a", 48_000);
+    assert!(matches!(
+        fx.controller.start(USER_ID, fx.frames_tx.clone()),
+        Err(AudioError::UnsupportedFormat)
+    ));
+    assert!(fx.backend.last_plan_for("spk-b").is_none());
+    assert_eq!(fx.backend.live_streams(), 0);
+}
+
 /// Стерео-выход: конфигурация согласуется с channels=2; звук пиров
 /// доходит до кольца воспроизведения.
 #[test]
@@ -555,7 +649,7 @@ fn speaker_test_goes_only_to_output() {
     let mut fx = Fixture::new(standard_inputs(), standard_outputs());
     fx.start();
     fx.controller.set_muted(true);
-    fx.controller.set_speaker_test(true);
+    fx.controller.set_speaker_test(true).unwrap();
     assert!(fx.controller.speaker_test());
 
     // Тик миксера: тон ложится в кольцо воспроизведения.
@@ -569,7 +663,7 @@ fn speaker_test_goes_only_to_output() {
     assert_no_frames(&mut fx.frames_rx, Duration::from_millis(300));
     assert!(fx.controller.is_muted());
 
-    fx.controller.set_speaker_test(false);
+    fx.controller.set_speaker_test(false).unwrap();
     assert!(!fx.controller.speaker_test());
     fx.controller.stop();
 }
@@ -682,4 +776,50 @@ fn disconnected_headset_is_rejected_on_switch() {
             .map(|d| d.id.as_str()),
         Some("mic-a")
     );
+}
+
+#[test]
+fn speaker_preview_opens_only_selected_output_and_stops_before_call() {
+    let fx = Fixture::new(standard_inputs(), standard_outputs());
+    fx.controller
+        .apply_selection(DeviceSelection {
+            input: DeviceChoice::System,
+            output: DeviceChoice::Device("spk-b".into()),
+        })
+        .unwrap();
+    fx.controller.set_speaker_test(true).unwrap();
+    assert!(fx.controller.speaker_test());
+    assert_eq!(fx.backend.live_streams(), 1);
+    assert!(fx.backend.last_plan_for("mic-a").is_none());
+    assert!(fx.backend.last_plan_for("spk-b").is_some());
+    let mut buffer = [0; FRAME_SAMPLES];
+    fx.backend.pump_playback(&mut buffer);
+    assert!(buffer.iter().any(|&sample| sample != 0));
+    fx.start();
+    assert_eq!(fx.backend.live_streams(), 2);
+    assert!(!fx.controller.speaker_test());
+    fx.controller.stop();
+    assert_eq!(fx.backend.live_streams(), 0);
+}
+
+#[test]
+fn speaker_preview_reports_failure_and_does_not_enable_tone() {
+    let fx = Fixture::new(standard_inputs(), standard_outputs());
+    fx.backend.fail_open("spk-a", FakeFailure::DeviceBusy);
+    assert!(matches!(
+        fx.controller.set_speaker_test(true),
+        Err(AudioError::DeviceBusy)
+    ));
+    assert!(!fx.controller.speaker_test());
+    assert_eq!(fx.backend.live_streams(), 0);
+}
+
+#[test]
+fn speaker_preview_stops_on_device_loss() {
+    let fx = Fixture::new(standard_inputs(), standard_outputs());
+    fx.controller.set_speaker_test(true).unwrap();
+    fx.backend
+        .trigger_output_error(StreamErrorCode::DeviceNotAvailable);
+    assert!(!fx.controller.speaker_test());
+    assert_eq!(fx.backend.live_streams(), 0);
 }

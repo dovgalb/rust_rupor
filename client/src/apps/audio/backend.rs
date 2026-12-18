@@ -10,8 +10,8 @@
 //! форматирования ошибок, логов и сетевых вызовов — колбэки используют
 //! заранее выделенные стековые буферы и кольцевые буферы rtrb; ошибки
 //! потоков передаются рабочим потокам кодом ([`StreamErrorCode`]), текст
-//! печатает рабочий поток. Преобразования формата и каналов (i16/f32,
-//! mono/stereo) — чистые функции из [`convert`](super::convert).
+//! печатает рабочий поток. Преобразования PCM и каналов
+//! выполняют чистые функции из [`convert`](super::convert).
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -159,22 +159,53 @@ impl CpalBackend {
             let (Ok(id), Ok(description)) = (device.id(), device.description()) else {
                 continue;
             };
-            let (default_rate, ranges) = if input {
-                let (Ok(default_config), Ok(configs)) = (
+            let direction = if input { "вход" } else { "выход" };
+            let name = description.name();
+            let (default, supported) = if input {
+                (
                     device.default_input_config(),
-                    device.supported_input_configs(),
-                ) else {
-                    continue;
-                };
-                (default_config.sample_rate(), collect_ranges(configs))
+                    device.supported_input_configs().map(collect_ranges),
+                )
             } else {
-                let (Ok(default_config), Ok(configs)) = (
+                (
                     device.default_output_config(),
-                    device.supported_output_configs(),
-                ) else {
-                    continue;
-                };
-                (default_config.sample_rate(), collect_ranges(configs))
+                    device.supported_output_configs().map(collect_ranges),
+                )
+            };
+            let mut ranges = match supported {
+                Ok(ranges) => ranges,
+                Err(error) => {
+                    eprintln!("[audio] {direction} {name:?}, запрос форматов: {error}");
+                    Vec::new()
+                }
+            };
+            let default_rate = match default {
+                Ok(config) => {
+                    // Некоторые драйверы сообщают рабочую конфигурацию
+                    // по умолчанию отдельно от списка доступных форматов.
+                    let rate = config.sample_rate();
+                    if let Some(format) = wire_format(config.sample_format()) {
+                        let range = ConfigRange {
+                            format,
+                            channels: config.channels(),
+                            min_rate: rate,
+                            max_rate: rate,
+                        };
+                        if !ranges.contains(&range) {
+                            ranges.push(range);
+                        }
+                    } else {
+                        eprintln!("[audio] {direction} {name:?}, неподдерживаемый формат по умолчанию: {}", config.sample_format());
+                    }
+                    rate
+                }
+                Err(error) => {
+                    eprintln!("[audio] {direction} {name:?}, запрос формата по умолчанию: {error}");
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    0
+                }
             };
             entries.push(DeviceEntry {
                 id: id.to_string(),
@@ -205,6 +236,27 @@ impl CpalBackend {
     }
 }
 
+// Для ввода и вывода CPAL требует конкретный тип сэмпла при сборке потока.
+macro_rules! build_stream {
+    ($build:ident, $device:expr, $plan:expr, $samples:expr, $error:expr) => {{
+        let config = stream_config($plan);
+        match $plan.format {
+            WireFormat::I16 => $build::<i16>($device, config, $samples, $error),
+            WireFormat::F32 => $build::<f32>($device, config, $samples, $error),
+            WireFormat::I32 => $build::<i32>($device, config, $samples, $error),
+            WireFormat::I24 => $build::<cpal::I24>($device, config, $samples, $error),
+            WireFormat::U16 => $build::<u16>($device, config, $samples, $error),
+            WireFormat::F64 => $build::<f64>($device, config, $samples, $error),
+            WireFormat::U32 => $build::<u32>($device, config, $samples, $error),
+            WireFormat::U24 => $build::<cpal::U24>($device, config, $samples, $error),
+            WireFormat::I8 => $build::<i8>($device, config, $samples, $error),
+            WireFormat::U8 => $build::<u8>($device, config, $samples, $error),
+            WireFormat::I64 => $build::<i64>($device, config, $samples, $error),
+            WireFormat::U64 => $build::<u64>($device, config, $samples, $error),
+        }
+    }};
+}
+
 impl AudioBackend for CpalBackend {
     fn input_devices(&self) -> Result<Vec<DeviceEntry>, AudioError> {
         Self::list(true)
@@ -222,22 +274,7 @@ impl AudioBackend for CpalBackend {
         on_error: ErrorCallback,
     ) -> Result<Box<dyn AudioStream>, AudioError> {
         let cpal_device = Self::find_device(true, &device.id)?;
-        let stream = match plan.format {
-            WireFormat::I16 => build_input::<i16>(
-                cpal_device,
-                stream_config(plan),
-                plan.channels,
-                on_samples,
-                on_error,
-            )?,
-            WireFormat::F32 => build_input::<f32>(
-                cpal_device,
-                stream_config(plan),
-                plan.channels,
-                on_samples,
-                on_error,
-            )?,
-        };
+        let stream = build_stream!(build_input, cpal_device, plan, on_samples, on_error)?;
         Ok(Box::new(CpalStream { stream }))
     }
 
@@ -249,22 +286,7 @@ impl AudioBackend for CpalBackend {
         on_error: ErrorCallback,
     ) -> Result<Box<dyn AudioStream>, AudioError> {
         let cpal_device = Self::find_device(false, &device.id)?;
-        let stream = match plan.format {
-            WireFormat::I16 => build_output::<i16>(
-                cpal_device,
-                stream_config(plan),
-                plan.channels,
-                on_samples,
-                on_error,
-            )?,
-            WireFormat::F32 => build_output::<f32>(
-                cpal_device,
-                stream_config(plan),
-                plan.channels,
-                on_samples,
-                on_error,
-            )?,
-        };
+        let stream = build_stream!(build_output, cpal_device, plan, on_samples, on_error)?;
         Ok(Box::new(CpalStream { stream }))
     }
 }
@@ -277,101 +299,57 @@ struct CpalStream {
 impl AudioStream for CpalStream {
     fn play(&self) -> Result<(), AudioError> {
         // Поток создаётся остановленным: play запускает передачу данных.
-        self.stream.play().map_err(AudioError::Cpal)
+        self.stream.play().map_err(map_cpal_error)
     }
 }
 
-/// Преобразование сэмплов устройства в рабочий формат (mono i16) и обратно.
-trait DeviceSamples: cpal::SizedSample {
-    /// Порция сэмплов устройства → i16 в `dst`.
-    fn to_i16(chunk: &[Self], dst: &mut [i16]) -> usize;
-    /// Mono i16 → буфер устройства с чередованием каналов.
-    fn from_mono_i16(mono: &[i16], dst: &mut [Self], channels: u16);
-}
-
-impl DeviceSamples for i16 {
-    fn to_i16(chunk: &[i16], dst: &mut [i16]) -> usize {
-        let count = chunk.len().min(dst.len());
-        dst[..count].copy_from_slice(&chunk[..count]);
-        count
-    }
-
-    fn from_mono_i16(mono: &[i16], dst: &mut [i16], channels: u16) {
-        convert::write_i16_interleaved(mono, dst, channels);
-    }
-}
-
-impl DeviceSamples for f32 {
-    fn to_i16(chunk: &[f32], dst: &mut [i16]) -> usize {
-        convert::f32_to_i16(chunk, dst)
-    }
-
-    fn from_mono_i16(mono: &[i16], dst: &mut [f32], channels: u16) {
-        convert::write_f32_interleaved(mono, dst, channels);
-    }
-}
-
-/// Поток ввода: колбэк только конвертирует сэмпл и кладёт в кольцо
-/// сессии (через `on_samples`); аллокаций, блокировок и логов нет.
-fn build_input<T: DeviceSamples>(
+// Порции измеряются в полных кадрах. Граница буфера mono не должна
+// разрывать кадр, даже если число каналов не делит MAX_CALLBACK_SAMPLES.
+fn build_input<T: cpal::SizedSample>(
     device: cpal::Device,
     config: cpal::StreamConfig,
-    channels: u16,
     mut on_samples: CaptureCallback,
     on_error: ErrorCallback,
-) -> Result<cpal::Stream, AudioError> {
+) -> Result<cpal::Stream, AudioError>
+where
+    i16: cpal::FromSample<T>,
+{
+    let channels = usize::from(config.channels);
     device
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                let mut buffer = [0i16; MAX_CALLBACK_SAMPLES];
-                for chunk in data.chunks(MAX_CALLBACK_SAMPLES) {
-                    let converted = T::to_i16(chunk, &mut buffer);
-                    let len = if channels == 2 {
-                        convert::downmix_stereo_in_place(&mut buffer[..converted])
-                    } else {
-                        converted
-                    };
-                    on_samples(&buffer[..len]);
+                let mut mono = [0i16; MAX_CALLBACK_SAMPLES];
+                for chunk in data.chunks(MAX_CALLBACK_SAMPLES * channels) {
+                    let len = convert::read_interleaved(chunk, &mut mono, channels);
+                    on_samples(&mono[..len]);
                 }
             },
-            move |error: cpal::Error| {
-                // Колбэк: только код ошибки, без форматирования.
-                on_error(StreamErrorCode::from_cpal(error.kind()));
-            },
+            move |error: cpal::Error| on_error(StreamErrorCode::from_cpal(error.kind())),
             None,
         )
         .map_err(map_cpal_error)
 }
 
-/// Поток вывода: колбэк запрашивает mono i16 у сессии (`on_samples`) и
-/// конвертирует его в формат устройства; аллокаций и блокировок нет.
-fn build_output<T: DeviceSamples>(
+fn build_output<T: cpal::SizedSample + cpal::FromSample<i16>>(
     device: cpal::Device,
     config: cpal::StreamConfig,
-    channels: u16,
     mut on_samples: PlaybackCallback,
     on_error: ErrorCallback,
 ) -> Result<cpal::Stream, AudioError> {
+    let channels = usize::from(config.channels);
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
                 let mut mono = [0i16; MAX_CALLBACK_SAMPLES];
-                for chunk in data.chunks_mut(MAX_CALLBACK_SAMPLES) {
-                    let frames = chunk.len() / channels as usize;
-                    if frames == 0 {
-                        break;
-                    }
-                    // Сессия заполняет буфер целиком: что не пришло из
-                    // кольца — тишина (естественный андерабан).
+                for chunk in data.chunks_mut(MAX_CALLBACK_SAMPLES * channels) {
+                    let frames = chunk.len() / channels;
                     on_samples(&mut mono[..frames]);
-                    T::from_mono_i16(&mono[..frames], chunk, channels);
+                    convert::write_interleaved(&mono[..frames], chunk, channels);
                 }
             },
-            move |error: cpal::Error| {
-                on_error(StreamErrorCode::from_cpal(error.kind()));
-            },
+            move |error: cpal::Error| on_error(StreamErrorCode::from_cpal(error.kind())),
             None,
         )
         .map_err(map_cpal_error)
@@ -385,21 +363,31 @@ fn stream_config(plan: &StreamPlan) -> cpal::StreamConfig {
     }
 }
 
+fn wire_format(format: cpal::SampleFormat) -> Option<WireFormat> {
+    Some(match format {
+        cpal::SampleFormat::I16 => WireFormat::I16,
+        cpal::SampleFormat::F32 => WireFormat::F32,
+        cpal::SampleFormat::I32 => WireFormat::I32,
+        cpal::SampleFormat::I24 => WireFormat::I24,
+        cpal::SampleFormat::U16 => WireFormat::U16,
+        cpal::SampleFormat::F64 => WireFormat::F64,
+        cpal::SampleFormat::U32 => WireFormat::U32,
+        cpal::SampleFormat::U24 => WireFormat::U24,
+        cpal::SampleFormat::I8 => WireFormat::I8,
+        cpal::SampleFormat::U8 => WireFormat::U8,
+        cpal::SampleFormat::I64 => WireFormat::I64,
+        cpal::SampleFormat::U64 => WireFormat::U64,
+        _ => return None,
+    })
+}
+
 fn collect_ranges(
     configs: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
 ) -> Vec<ConfigRange> {
     configs
         .filter_map(|config| {
-            // Форматы, которые сессия не поддерживает, пропускаются:
-            // если устройством нечего предложить, согласование вернёт
-            // понятную ошибку неподдерживаемого формата.
-            let format = match config.sample_format() {
-                cpal::SampleFormat::I16 => WireFormat::I16,
-                cpal::SampleFormat::F32 => WireFormat::F32,
-                _ => return None,
-            };
             Some(ConfigRange {
-                format,
+                format: wire_format(config.sample_format())?,
                 channels: config.channels(),
                 min_rate: config.min_sample_rate(),
                 max_rate: config.max_sample_rate(),
@@ -418,6 +406,7 @@ fn device_id_matches(device: &cpal::Device, id: &str) -> bool {
 /// система, исчезнувшее устройство и неподдерживаемая конфигурация
 /// различаются, прочее оборачивается как есть.
 fn map_cpal_error(error: cpal::Error) -> AudioError {
+    eprintln!("[audio] CPAL {:?}: {error}", error.kind());
     match error.kind() {
         cpal::ErrorKind::PermissionDenied => AudioError::PermissionDenied,
         cpal::ErrorKind::DeviceBusy => AudioError::DeviceBusy,

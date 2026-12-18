@@ -20,7 +20,8 @@ use super::backend::AudioBackend;
 use super::devices::{resolve_choice, ActiveDevices, DeviceEntry, DeviceInfo, DeviceSelection};
 use super::levels::AudioRuntime;
 use super::streams::{
-    open_mic_preview, AudioError, AudioEvent, AudioSession, MicPreview, SessionParams,
+    open_mic_preview, open_speaker_preview, AudioError, AudioEvent, AudioSession, MicPreview,
+    SessionParams, SpeakerPreview,
 };
 
 /// Управление аудиосессией комнаты (интерфейс сетевого потока).
@@ -97,7 +98,7 @@ pub trait AudioService: Send + Sync {
 
     /// Локальная проверка динамиков: тон идёт только в вывод, в сеть
     /// не кодируется и mute не снимает.
-    fn set_speaker_test(&self, on: bool);
+    fn set_speaker_test(&self, on: bool) -> Result<(), AudioError>;
 
     /// Идёт ли проверка микрофона вне звонка.
     fn mic_preview_active(&self) -> bool;
@@ -148,6 +149,7 @@ pub struct CpalAudioController {
     running: Mutex<Option<RunningAudio>>,
     /// Проверка микрофона вне звонка.
     preview: Mutex<Option<MicPreview>>,
+    speaker_preview: Mutex<Option<SpeakerPreview>>,
 }
 
 impl CpalAudioController {
@@ -159,7 +161,15 @@ impl CpalAudioController {
             active: Mutex::new(ActiveDevices::none()),
             running: Mutex::new(None),
             preview: Mutex::new(None),
+            speaker_preview: Mutex::new(None),
         }
+    }
+
+    /// Вызывается под блокировкой running до смены устройств или начала звонка.
+    fn stop_previews(&self) {
+        self.stop_mic_preview();
+        self.speaker_preview.lock().expect("audio lock").take();
+        self.runtime.set_test_tone(false);
     }
 
     /// Отправить событие миксеру, если сессия жива.
@@ -238,6 +248,8 @@ impl AudioController for CpalAudioController {
         if guard.is_some() {
             return Ok(());
         }
+        // Освободить микрофон проверки до согласования устройств звонка.
+        self.stop_previews();
         // Сессия начинается с чистых флагов: потеря устройств и локальная
         // проверка прошлого жизненного цикла не переносятся.
         self.runtime.reset_call_state();
@@ -253,8 +265,9 @@ impl AudioController for CpalAudioController {
 
     fn stop(&self) {
         // Деструктор сессии останавливает потоки и рабочие нити.
-        let taken = self.running.lock().expect("audio lock").take();
-        drop(taken);
+        let mut running = self.running.lock().expect("audio lock");
+        drop(running.take());
+        self.stop_previews();
         self.runtime.reset_call_state();
         *self.active.lock().expect("audio lock") = ActiveDevices::none();
     }
@@ -325,6 +338,8 @@ impl AudioService for CpalAudioController {
         self.validate_selection(&selection)?;
         let mut guard = self.running.lock().expect("audio lock");
         if guard.is_none() {
+            // Проверки привязаны к прежним устройствам.
+            self.stop_previews();
             // Звонок не идёт: выбор сохраняется для следующего запуска.
             *self.requested.lock().expect("audio lock") = selection;
             return Ok(());
@@ -360,6 +375,7 @@ impl AudioService for CpalAudioController {
             Err(e) => {
                 // Новый выбор не открылся: восстанавливаем прежние
                 // рабочие устройства, если они доступны.
+                eprintln!("[audio] ошибка смены устройств: {e}, восстанавливаем предыдущий выбор");
                 match self.build_session(user_id, &frames_tx, &old_selection) {
                     Ok((session, events_tx)) => {
                         self.install(
@@ -401,11 +417,29 @@ impl AudioService for CpalAudioController {
     }
 
     fn speaker_test(&self) -> bool {
+        let mut preview = self.speaker_preview.lock().expect("audio lock");
+        if preview.as_ref().is_some_and(SpeakerPreview::failed) {
+            preview.take();
+            self.runtime.set_test_tone(false);
+        }
         self.runtime.test_tone()
     }
 
-    fn set_speaker_test(&self, on: bool) {
+    fn set_speaker_test(&self, on: bool) -> Result<(), AudioError> {
+        let running = self.running.lock().expect("audio lock");
+        let mut preview = self.speaker_preview.lock().expect("audio lock");
+        if !on {
+            preview.take();
+        } else if running.is_none() && preview.is_none() {
+            let selection = self.requested.lock().expect("audio lock").clone();
+            *preview = Some(open_speaker_preview(
+                self.backend.as_ref(),
+                &selection,
+                self.runtime.clone(),
+            )?);
+        }
         self.runtime.set_test_tone(on);
+        Ok(())
     }
 
     fn mic_preview_active(&self) -> bool {
@@ -496,7 +530,9 @@ impl AudioService for NullAudioService {
         false
     }
 
-    fn set_speaker_test(&self, _on: bool) {}
+    fn set_speaker_test(&self, _on: bool) -> Result<(), AudioError> {
+        Ok(())
+    }
 
     fn mic_preview_active(&self) -> bool {
         false

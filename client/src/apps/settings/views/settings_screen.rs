@@ -299,12 +299,16 @@ impl SettingsScreen {
         if self.audio.speaker_test() {
             ui.horizontal(|ui| {
                 if ui.button("Остановить проверку динамиков").clicked() {
-                    self.audio.set_speaker_test(false);
+                    let _ = self.audio.set_speaker_test(false);
                 }
                 ui.colored_label(theme::SPEAKING, "Тестовый сигнал идёт в динамики");
             });
         } else if ui.button("Проверить динамики").clicked() {
-            self.audio.set_speaker_test(true);
+            self.error = self
+                .audio
+                .set_speaker_test(true)
+                .err()
+                .map(|error| format!("Проверка динамиков не запущена: {error}"));
         }
         // Захват вне звонка запрашивается только явным запуском
         // проверки микрофона; во время звонка уровень приходит из сессии.
@@ -319,9 +323,11 @@ impl SettingsScreen {
                 self.audio.stop_mic_preview();
             }
         } else if ui.button("Проверить микрофон").clicked() {
-            if let Err(error) = self.audio.start_mic_preview() {
-                self.error = Some(format!("Проверка микрофона не запущена: {error}"));
-            }
+            self.error = self
+                .audio
+                .start_mic_preview()
+                .err()
+                .map(|error| format!("Проверка микрофона не запущена: {error}"));
         }
 
         ui.add_space(8.0);
@@ -506,8 +512,12 @@ mod tests {
         fn speaker_test(&self) -> bool {
             self.speaker_test.load(Ordering::Relaxed)
         }
-        fn set_speaker_test(&self, on: bool) {
+        fn set_speaker_test(
+            &self,
+            on: bool,
+        ) -> Result<(), crate::apps::audio::streams::AudioError> {
             self.speaker_test.store(on, Ordering::Relaxed);
+            Ok(())
         }
         fn mic_preview_active(&self) -> bool {
             self.preview.load(Ordering::Relaxed)
@@ -583,7 +593,7 @@ mod tests {
     #[test]
     fn cancel_close_stops_local_checks() {
         let audio = Arc::new(LongNameAudio::default());
-        audio.set_speaker_test(true);
+        audio.set_speaker_test(true).unwrap();
         audio.start_mic_preview().expect("проверка");
         let mut screen = test_screen(audio.clone());
         screen.open();

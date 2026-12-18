@@ -3,13 +3,13 @@
 //!
 //! Правила из ТЗ и этапа 09:
 //! * в колбэках cpal нельзя блокироваться, логировать и аллоцировать —
-//!   колбэки только копируют сэмплы в кольцевые буферы rtrb (преобразование
+//!   в звонке колбэки копируют сэмплы в кольцевые буферы rtrb (преобразование
 //!   формата и каналов делает аппаратный слой, см. `backend`);
 //! * захват: буфер железа → rtrb-кольцо i16 → поток-энкодер (кадры 20 мс);
 //! * приём: кадры → поток-миксер (декодирование на пире, джиттер-буфер
 //!   60 мс, суммирование с насыщением) → rtrb-кольцо → колбэк playback;
 //! * частота и формат железа согласуются с аудиоконтрактом (`devices`):
-//!   48 kHz, если устройство их держит, иначе дефолтный формат; отличие
+//!   сначала 48 kHz, затем системная или доступная частота; отличие
 //!   сглаживает ресемплер;
 //! * смена устройств перестраивает сессию: старые потоки останавливаются
 //!   до открытия новых — второго захвата поверх активного потока нет;
@@ -18,7 +18,7 @@
 //! * потеря выбранного микрофона останавливает передачу до явного выбора
 //!   нового устройства; воспроизведение продолжается.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -27,10 +27,13 @@ use std::time::Duration;
 use protocol::audio::FRAME_SAMPLES;
 use protocol::frame;
 
-use super::backend::{AudioBackend, AudioStream, StreamErrorCode, MAX_CALLBACK_SAMPLES};
+use super::backend::{
+    AudioBackend, AudioStream, ErrorCallback, StreamErrorCode, MAX_CALLBACK_SAMPLES,
+};
 use super::codec::{self, AudioCodec, CodecError};
 use super::devices::{
-    negotiate_input, negotiate_output, resolve_choice, ActiveDevice, ActiveDevices, DeviceSelection,
+    resolve_choice, stream_plans, ActiveDevice, ActiveDevices, DeviceEntry, DeviceSelection,
+    StreamPlan, WireFormat,
 };
 use super::levels::{apply_gain_percent, peak_level, AudioRuntime, ToneGenerator};
 use super::mixer::{mix, JitterBuffer};
@@ -99,6 +102,189 @@ pub struct SessionParams<'a> {
     pub runtime: Arc<AudioRuntime>,
 }
 
+/// Буфер и слот ошибки принадлежат конкретной попытке открытия.
+/// После отказа драйвера следующая попытка получает чистые буферы.
+struct StartedStream<T> {
+    stream: Box<dyn AudioStream>,
+    rate: u32,
+    buffer: T,
+    error: Arc<AtomicU8>,
+}
+
+/// Группируем дискретные частоты без превращения их в сплошной диапазон.
+fn log_capabilities(direction: &str, entry: &DeviceEntry) {
+    let mut groups = BTreeMap::new();
+    for range in &entry.ranges {
+        groups
+            .entry((range.format, range.channels))
+            .or_insert_with(Vec::new)
+            .push((range.min_rate, range.max_rate));
+    }
+    for ((format, channels), mut rates) in groups {
+        rates.sort_unstable();
+        rates.dedup();
+        let hz = rates
+            .into_iter()
+            .map(|(min, max)| {
+                if min == max {
+                    min.to_string()
+                } else {
+                    format!("{min}–{max}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "[audio] {direction} {:?}, {format:?}, каналов={channels}, Гц: {hz}",
+            entry.name
+        );
+    }
+}
+
+fn start_stream<T>(
+    entry: &DeviceEntry,
+    direction: &str,
+    preferred: WireFormat,
+    open: impl Fn(&StreamPlan, ErrorCallback) -> Result<(Box<dyn AudioStream>, T), AudioError>,
+) -> Result<StartedStream<T>, AudioError> {
+    let name = &entry.name;
+    let plans = stream_plans(entry, preferred);
+    eprintln!(
+        "[audio] {direction} {name:?}, системное={}, частота по умолчанию={} Гц, вариантов={}",
+        entry.is_default,
+        entry.default_rate,
+        plans.len()
+    );
+    log_capabilities(direction, entry);
+    // Ограничиваем число повторов на драйверах с сотнями комбинаций.
+    const MAX_ATTEMPTS: usize = 16;
+    for plan in plans.iter().take(MAX_ATTEMPTS) {
+        let error = Arc::new(AtomicU8::new(0));
+        let slot = error.clone();
+        let callback = Box::new(move |code| store_first_error(&slot, code));
+        let mut stage = "открытие";
+        let result = open(plan, callback).and_then(|(stream, buffer)| {
+            stage = "запуск";
+            stream.play()?;
+            Ok(StartedStream {
+                stream,
+                rate: plan.rate,
+                buffer,
+                error,
+            })
+        });
+        match result {
+            Ok(started) => {
+                eprintln!(
+                    "[audio] {direction} {name:?} запущен, {} Гц, каналов={}, {:?}",
+                    plan.rate, plan.channels, plan.format
+                );
+                return Ok(started);
+            }
+            Err(error) => {
+                eprintln!(
+                    "[audio] {direction} {name:?}, {} Гц, каналов={}, {:?}, {stage}: {error}",
+                    plan.rate, plan.channels, plan.format
+                );
+                if !matches!(error, AudioError::UnsupportedFormat) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[audio] {direction} {name:?}, совместимый формат не найден, проверено {} из {}",
+        plans.len().min(MAX_ATTEMPTS),
+        plans.len()
+    );
+    Err(AudioError::UnsupportedFormat)
+}
+
+fn start_capture(
+    backend: &dyn AudioBackend,
+    entry: &DeviceEntry,
+) -> Result<StartedStream<rtrb::Consumer<i16>>, AudioError> {
+    start_stream(entry, "вход", WireFormat::I16, |plan, on_error| {
+        let (mut producer, consumer) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
+        let stream = backend.open_input(
+            entry,
+            plan,
+            Box::new(move |samples| {
+                let _ = producer.push_entire_slice(samples);
+            }),
+            on_error,
+        )?;
+        Ok((stream, consumer))
+    })
+}
+
+fn start_playback(
+    backend: &dyn AudioBackend,
+    entry: &DeviceEntry,
+) -> Result<StartedStream<rtrb::Producer<i16>>, AudioError> {
+    start_stream(entry, "выход", WireFormat::F32, |plan, on_error| {
+        let (producer, mut consumer) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
+        let stream = backend.open_output(
+            entry,
+            plan,
+            Box::new(move |samples| {
+                let (_, rest) = consumer.pop_partial_slice(samples);
+                rest.fill(0);
+            }),
+            on_error,
+        )?;
+        Ok((stream, producer))
+    })
+}
+
+pub(super) struct SpeakerPreview(StartedStream<()>);
+
+impl SpeakerPreview {
+    /// Опрос из интерфейса, чтобы не писать в лог из колбэка CPAL.
+    pub(super) fn failed(&self) -> bool {
+        if let Some(code) = take_error_code(&self.0.error) {
+            eprintln!("[audio] выход (проверка): {}", code.text());
+            return true;
+        }
+        false
+    }
+}
+
+/// Вне звонка открывается только выход. Тон синтезируется сразу на
+/// частоте выбранного устройства, без захвата, микшера и сетевых каналов.
+pub(super) fn open_speaker_preview(
+    backend: &dyn AudioBackend,
+    selection: &DeviceSelection,
+    runtime: Arc<AudioRuntime>,
+) -> Result<SpeakerPreview, AudioError> {
+    let outputs = backend
+        .output_devices()
+        .inspect_err(|e| eprintln!("[audio] список выходов: {e}"))?;
+    let entry = resolve_choice(&outputs, &selection.output)
+        .and_then(|entry| entry.ok_or(AudioError::NoOutputDevice))
+        .inspect_err(|e| eprintln!("[audio] проверка динамиков: {e}"))?;
+    let preview = start_stream(
+        entry,
+        "выход (проверка)",
+        WireFormat::F32,
+        |plan, on_error| {
+            let mut tone = ToneGenerator::new(plan.rate);
+            let runtime = runtime.clone();
+            let stream = backend.open_output(
+                entry,
+                plan,
+                Box::new(move |samples| {
+                    tone.fill_frame(samples);
+                    apply_gain_percent(samples, runtime.output_gain());
+                }),
+                on_error,
+            )?;
+            Ok((stream, ()))
+        },
+    )?;
+    Ok(SpeakerPreview(preview))
+}
+
 /// Аудиосессия комнаты. Создаётся при входе в комнату и при каждой
 /// перестройке потоков, уничтожается при выходе/обрыве. Держит потоки
 /// живыми, пока существует; деструктор останавливает потоки и рабочие
@@ -137,109 +323,64 @@ impl AudioSession {
             runtime,
         } = params;
 
-        let inputs = backend.input_devices()?;
-        let outputs = backend.output_devices()?;
+        let inputs = backend
+            .input_devices()
+            .inspect_err(|e| eprintln!("[audio] список входов: {e}"))?;
+        let input_entry = resolve_choice(&inputs, &selection.input)
+            .inspect_err(|e| eprintln!("[audio] выбор микрофона: {e}"))?;
+        let capture = input_entry
+            .map(|entry| start_capture(backend, entry))
+            .transpose()?;
+        if capture.is_none() {
+            eprintln!("[audio] нет микрофона, запускаем только воспроизведение");
+        }
 
-        // Выход обязателен: без него сессия не имеет смысла.
-        let output_entry =
-            resolve_choice(&outputs, &selection.output)?.ok_or(AudioError::NoOutputDevice)?;
-        let output_plan = negotiate_output(output_entry)?;
-
-        // Вход может отсутствовать (слушаем без микрофона) или выбран
-        // явно; исчезнувшее явно выбранное устройство — ошибка.
-        let input_entry = resolve_choice(&inputs, &selection.input)?;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let mute = Arc::new(AtomicBool::new(false));
-        // Ошибки потоков: колбэк только кладёт код в атомик (без блокировок
-        // и аллокаций), текст печатает рабочий поток.
-        let input_error = Arc::new(AtomicU8::new(0));
-        let output_error = Arc::new(AtomicU8::new(0));
-
-        // --- захват: колбэк → rtrb → энкодер ---
-        let mut input_stream: Option<Box<dyn AudioStream>> = None;
-        let mut capture_cons: Option<rtrb::Consumer<i16>> = None;
-        let mut input_rate = 0;
-        let input_device = match input_entry {
-            Some(entry) => {
-                let plan = negotiate_input(entry)?;
-                let (mut capture_prod, cons) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
-                input_stream = Some(backend.open_input(
-                    entry,
-                    &plan,
-                    Box::new(move |samples: &[i16]| {
-                        // Кольцо переполнено — кадр отбрасывается
-                        // (детерминированно).
-                        let _ = capture_prod.push_entire_slice(samples);
-                    }),
-                    {
-                        let slot = input_error.clone();
-                        Box::new(move |code: StreamErrorCode| store_first_error(&slot, code))
-                    },
-                )?);
-                capture_cons = Some(cons);
-                input_rate = plan.rate;
-                Some(ActiveDevice {
-                    id: entry.id.clone(),
-                    name: entry.name.clone(),
-                })
-            }
-            None => None,
-        };
-
-        // --- воспроизведение: миксер → rtrb → колбэк ---
-        let (playback_prod, mut playback_cons) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
-        let output_stream = backend.open_output(
-            output_entry,
-            &output_plan,
-            Box::new(move |samples: &mut [i16]| {
-                // Колбэк: без аллокаций/блокировок/логов. Недозаполнение
-                // кольца — тишина (естественный андерабан).
-                let filled_len = {
-                    let (filled, _) = playback_cons.pop_partial_slice(samples);
-                    filled.len()
-                };
-                for slot in &mut samples[filled_len..] {
-                    *slot = 0;
-                }
-            }),
-            {
-                let slot = output_error.clone();
-                Box::new(move |code: StreamErrorCode| store_first_error(&slot, code))
-            },
-        )?;
+        // При запуске микрофона Bluetooth-гарнитура может сменить профиль.
+        // Запрашиваем доступные выходы и частоты уже после этого перехода.
+        let outputs = backend
+            .output_devices()
+            .inspect_err(|e| eprintln!("[audio] список выходов: {e}"))?;
+        let output_entry = resolve_choice(&outputs, &selection.output)
+            .and_then(|entry| entry.ok_or(AudioError::NoOutputDevice))
+            .inspect_err(|e| eprintln!("[audio] выбор динамиков: {e}"))?;
+        let StartedStream {
+            stream: output_stream,
+            rate: output_rate,
+            buffer: playback_prod,
+            error: output_error,
+        } = start_playback(backend, output_entry)?;
         let output_device = Some(ActiveDevice {
             id: output_entry.id.clone(),
             name: output_entry.name.clone(),
         });
+        let input_device = input_entry.map(|entry| ActiveDevice {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+        });
 
-        // Потоки запускаются только когда успешно открыты оба: при сбое
-        // открытое освобождается деструкторами, нити не стартуют.
-        if let Some(stream) = input_stream.as_ref() {
-            stream.play()?;
-        }
-        output_stream.play()?;
-
-        // --- нити: стартуют после подтверждения железа ---
-        let encoder_handle = match capture_cons {
-            Some(capture_cons) => {
-                let context = EncoderContext {
-                    stop: stop.clone(),
-                    mute: mute.clone(),
-                    runtime: runtime.clone(),
-                    input_error,
-                };
-                Some(
-                    thread::Builder::new()
-                        .name("rupor-encode".into())
-                        .spawn(move || {
-                            encoder_loop(context, user_id, capture_cons, input_rate, frames_tx);
-                        })
-                        .expect("spawn encode thread"),
-                )
+        let stop = Arc::new(AtomicBool::new(false));
+        let mute = Arc::new(AtomicBool::new(false));
+        let mut input_stream = None;
+        let encoder_handle = capture.map(|capture| {
+            input_stream = Some(capture.stream);
+            // Не отправляем звук, накопившийся за время открытия выхода.
+            let mut consumer = capture.buffer;
+            if let Ok(chunk) = consumer.read_chunk(consumer.slots()) {
+                chunk.commit_all();
             }
-            None => None,
-        };
+            let context = EncoderContext {
+                stop: stop.clone(),
+                mute: mute.clone(),
+                runtime: runtime.clone(),
+                input_error: capture.error,
+            };
+            thread::Builder::new()
+                .name("rupor-encode".into())
+                .spawn(move || {
+                    encoder_loop(context, user_id, consumer, capture.rate, frames_tx);
+                })
+                .expect("spawn encode thread")
+        });
 
         let mixer_handle = {
             let stop = stop.clone();
@@ -251,7 +392,7 @@ impl AudioSession {
                         runtime,
                         output_error,
                         events_rx,
-                        output_plan.rate,
+                        output_rate,
                         playback_prod,
                     );
                 })
@@ -322,24 +463,18 @@ pub fn open_mic_preview(
     selection: &DeviceSelection,
     runtime: Arc<AudioRuntime>,
 ) -> Result<MicPreview, AudioError> {
-    let inputs = backend.input_devices()?;
-    let entry = resolve_choice(&inputs, &selection.input)?.ok_or(AudioError::NoInputDevice)?;
-    let plan = negotiate_input(entry)?;
-
-    let (mut capture_prod, capture_cons) = rtrb::RingBuffer::<i16>::new(RING_SAMPLES);
-    let input_error = Arc::new(AtomicU8::new(0));
-    let stream = backend.open_input(
-        entry,
-        &plan,
-        Box::new(move |samples: &[i16]| {
-            let _ = capture_prod.push_entire_slice(samples);
-        }),
-        {
-            let slot = input_error.clone();
-            Box::new(move |code: StreamErrorCode| store_first_error(&slot, code))
-        },
-    )?;
-    stream.play()?;
+    let inputs = backend
+        .input_devices()
+        .inspect_err(|e| eprintln!("[audio] список входов: {e}"))?;
+    let entry = resolve_choice(&inputs, &selection.input)
+        .and_then(|entry| entry.ok_or(AudioError::NoInputDevice))
+        .inspect_err(|e| eprintln!("[audio] проверка микрофона: {e}"))?;
+    let StartedStream {
+        stream,
+        buffer: capture_cons,
+        error: input_error,
+        ..
+    } = start_capture(backend, entry)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
@@ -411,7 +546,7 @@ fn encoder_loop(
                 context.runtime.set_capture_lost(true);
                 context.runtime.set_input_level(0);
             }
-            eprintln!("микрофон: {}", code.text());
+            eprintln!("[audio] микрофон: {}", code.text());
         }
         if context.runtime.capture_lost() {
             // Передача остановлена: кольцо заполняется, кадры отбрасываются
@@ -480,7 +615,8 @@ fn mixer_loop(
     let resample = output_rate != contract_rate;
     let mut resampler = LinearResampler::new(contract_rate, output_rate);
     let mut resampled: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES);
-    let mut tone_buffer = [0i16; FRAME_SAMPLES];
+    // За один тик выход потребляет 20 мс на своей частоте.
+    let mut tone_buffer = vec![0i16; (output_rate / 50) as usize];
     let mut tone: Option<ToneGenerator> = None;
     let mut slots: HashMap<u64, PeerSlot> = HashMap::new();
     let mut decode_buf = vec![0i16; codec::DECODE_BUFFER_SAMPLES];
@@ -492,7 +628,7 @@ fn mixer_loop(
                 // звонок жив до явного выбора нового устройства.
                 runtime.set_output_lost(true);
             }
-            eprintln!("воспроизведение: {}", code.text());
+            eprintln!("[audio] воспроизведение: {}", code.text());
         }
         // 1. События сети (неблокирующий вычит).
         while let Ok(event) = events_rx.try_recv() {
@@ -590,7 +726,7 @@ fn preview_loop(
     while !stop.load(Ordering::Relaxed) {
         if let Some(code) = take_error_code(&input_error) {
             runtime.set_input_level(0);
-            eprintln!("микрофон (проверка): {}", code.text());
+            eprintln!("[audio] микрофон (проверка): {}", code.text());
         }
         let (filled, _) = capture_cons.pop_partial_slice(&mut buffer);
         if !filled.is_empty() {

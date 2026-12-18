@@ -38,37 +38,46 @@ pub fn downmix_stereo_in_place(samples: &mut [i16]) -> usize {
     frames
 }
 
-/// Записать mono i16 в буфер устройства как i16 с чередованием каналов:
-/// `channels == 1` — mono, `channels == 2` — дублирование в стерео.
-pub fn write_i16_interleaved(mono: &[i16], dst: &mut [i16], channels: u16) {
-    debug_assert!(channels == 1 || channels == 2);
-    for (index, &sample) in mono.iter().enumerate() {
-        let base = index * channels as usize;
-        if base >= dst.len() {
-            break;
-        }
-        dst[base] = sample;
-        if channels == 2 && base + 1 < dst.len() {
-            dst[base + 1] = sample;
-        }
+/// Как и для стереомикрофона, берём первый канал каждого полного кадра.
+/// На многоканальной звуковой карте остальные входы могут быть независимыми.
+pub(super) fn read_interleaved<T: cpal::Sample>(
+    src: &[T],
+    dst: &mut [i16],
+    channels: usize,
+) -> usize
+where
+    i16: cpal::FromSample<T>,
+{
+    use cpal::Sample;
+    let frames = (src.len() / channels).min(dst.len());
+    for (slot, frame) in dst.iter_mut().zip(src.chunks_exact(channels)) {
+        *slot = i16::from_sample(frame[0]);
     }
+    frames
 }
 
-/// Записать mono i16 в буфер устройства как f32 с чередованием каналов
-/// (конвертация и дублирование в стерео за один проход).
-pub fn write_f32_interleaved(mono: &[i16], dst: &mut [f32], channels: u16) {
-    debug_assert!(channels == 1 || channels == 2);
-    for (index, &sample) in mono.iter().enumerate() {
-        let base = index * channels as usize;
-        if base >= dst.len() {
-            break;
-        }
-        let value = sample as f32 / 32768.0;
-        dst[base] = value;
-        if channels == 2 && base + 1 < dst.len() {
-            dst[base + 1] = value;
-        }
+/// Голос идёт в переднюю пару (либо единственный канал). Остальные
+/// каналы, в том числе сабвуфер, заполняем тишиной в формате устройства.
+pub(super) fn write_interleaved<T: cpal::Sample + cpal::FromSample<i16>>(
+    mono: &[i16],
+    dst: &mut [T],
+    channels: usize,
+) {
+    for (frame, &sample) in dst.chunks_exact_mut(channels).zip(mono) {
+        let (front, rest) = frame.split_at_mut(channels.min(2));
+        front.fill(T::from_sample(sample));
+        rest.fill(T::EQUILIBRIUM);
     }
+    let written = mono.len().min(dst.len() / channels) * channels;
+    dst[written..].fill(T::EQUILIBRIUM);
+}
+
+pub fn write_i16_interleaved(mono: &[i16], dst: &mut [i16], channels: u16) {
+    write_interleaved(mono, dst, channels.into());
+}
+
+pub fn write_f32_interleaved(mono: &[i16], dst: &mut [f32], channels: u16) {
+    write_interleaved(mono, dst, channels.into());
 }
 
 #[cfg(test)]
@@ -147,6 +156,51 @@ mod tests {
         write_f32_interleaved(&mono, &mut dst, 2);
         assert!((dst[0] - 0.5).abs() < 0.001);
         assert_eq!(dst[0], dst[1]);
+    }
+
+    #[test]
+    fn pcm_variants_preserve_signal_and_silence() {
+        fn round_trip<T: cpal::Sample + cpal::FromSample<i16>>()
+        where
+            i16: cpal::FromSample<T>,
+        {
+            let input = [i16::MIN, -16384, 0, 16384, 32512];
+            let mut wire = [T::EQUILIBRIUM; 30];
+            write_interleaved(&input, &mut wire, 6);
+            let mut output = [0; 5];
+            assert_eq!(read_interleaved(&wire, &mut output, 6), input.len());
+            assert_eq!(input, output);
+        }
+        round_trip::<i8>();
+        round_trip::<u8>();
+        round_trip::<i16>();
+        round_trip::<u16>();
+        round_trip::<cpal::I24>();
+        round_trip::<cpal::U24>();
+        round_trip::<i32>();
+        round_trip::<u32>();
+        round_trip::<i64>();
+        round_trip::<u64>();
+        round_trip::<f32>();
+        round_trip::<f64>();
+    }
+
+    #[test]
+    fn surround_uses_front_pair_and_unsigned_silence() {
+        let mut dst = [1u16; 17];
+        write_interleaved(&[i16::MIN, i16::MAX], &mut dst, 8);
+        assert_eq!(&dst[..2], &[0, 0]);
+        assert_eq!(&dst[2..8], &[32768; 6]);
+        assert_eq!(&dst[8..10], &[65535, 65535]);
+        assert_eq!(&dst[10..], &[32768; 7]);
+    }
+
+    #[test]
+    fn multichannel_capture_preserves_frame_boundaries() {
+        let mut mono = [0; 2];
+        let src = [i32::MIN, 5, 6, 7, i32::MAX, 1, 2, 3, 4];
+        assert_eq!(read_interleaved(&src, &mut mono, 4), 2);
+        assert_eq!(mono, [i16::MIN, i16::MAX]);
     }
 
     #[test]

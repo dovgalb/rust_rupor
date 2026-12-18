@@ -68,13 +68,21 @@ impl ActiveDevices {
     }
 }
 
-/// Формат сэмплов на проводе устройства: поддерживаются i16 и f32.
-/// Прочие форматы (u16, i32, …) в сессию не берутся — согласование
-/// вернёт [`AudioError::UnsupportedFormat`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Форматы PCM, которые можно преобразовать в рабочий mono i16 и обратно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum WireFormat {
     I16,
     F32,
+    I32,
+    I24,
+    U16,
+    F64,
+    U32,
+    U24,
+    I8,
+    U8,
+    I64,
+    U64,
 }
 
 /// Диапазон конфигураций устройства: формат, каналы, частоты.
@@ -92,7 +100,7 @@ pub struct DeviceEntry {
     pub id: String,
     pub name: String,
     pub is_default: bool,
-    /// Частота дефолтного формата устройства (заведомо рабочая).
+    /// Частота по умолчанию, 0 при ошибке запроса драйвера.
     pub default_rate: u32,
     pub ranges: Vec<ConfigRange>,
 }
@@ -116,62 +124,56 @@ pub struct StreamPlan {
     pub format: WireFormat,
 }
 
-/// Согласовать конфигурацию входа: предпочтителен i16 (данные микрофона
-/// сразу в рабочем формате), затем f32.
+/// Предпочтительный план для микрофона.
 pub fn negotiate_input(entry: &DeviceEntry) -> Result<StreamPlan, AudioError> {
-    negotiate(entry, &[WireFormat::I16, WireFormat::F32])
+    stream_plans(entry, WireFormat::I16)
+        .into_iter()
+        .next()
+        .ok_or(AudioError::UnsupportedFormat)
 }
 
-/// Согласовать конфигурацию выхода: предпочтителен f32 (формат колбэка
-/// воспроизведения), затем i16.
+/// Предпочтительный план для воспроизведения.
 pub fn negotiate_output(entry: &DeviceEntry) -> Result<StreamPlan, AudioError> {
-    negotiate(entry, &[WireFormat::F32, WireFormat::I16])
+    stream_plans(entry, WireFormat::F32)
+        .into_iter()
+        .next()
+        .ok_or(AudioError::UnsupportedFormat)
 }
 
-/// Согласование: формат из списка предпочтений, каналы mono → stereo,
-/// частота контрактная (48 kHz), если устройство её держит, иначе дефолтная.
-/// Пустой результат по всем комбинациям — понятная ошибка формата.
-fn negotiate(
-    entry: &DeviceEntry,
-    preferred_formats: &[WireFormat],
-) -> Result<StreamPlan, AudioError> {
-    for &format in preferred_formats {
-        for &channels in &[1u16, 2u16] {
-            let matching: Vec<&ConfigRange> = entry
-                .ranges
-                .iter()
-                .filter(|range| range.format == format && range.channels == channels)
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            if matching
-                .iter()
-                .any(|range| rates_cover(&range.min_rate, &range.max_rate, SAMPLE_RATE_HZ))
-            {
-                return Ok(StreamPlan {
-                    rate: SAMPLE_RATE_HZ,
-                    channels,
-                    format,
-                });
-            }
-            if matching
-                .iter()
-                .any(|range| rates_cover(&range.min_rate, &range.max_rate, entry.default_rate))
-            {
-                return Ok(StreamPlan {
-                    rate: entry.default_rate,
-                    channels,
-                    format,
+/// Сначала 48 кГц, затем частота устройства, затем ближайшая доступная
+/// граница диапазона. Для широкого диапазона сохраняем и системную
+/// частоту на случай, если драйвер отклонит открытие на 48 кГц.
+pub(super) fn stream_plans(entry: &DeviceEntry, preferred: WireFormat) -> Vec<StreamPlan> {
+    let mut plans = Vec::new();
+    for range in &entry.ranges {
+        if range.channels == 0 || range.min_rate == 0 || range.min_rate > range.max_rate {
+            continue;
+        }
+        let nearest = SAMPLE_RATE_HZ.clamp(range.min_rate, range.max_rate);
+        for rate in [nearest, entry.default_rate] {
+            if (range.min_rate..=range.max_rate).contains(&rate) {
+                plans.push(StreamPlan {
+                    rate,
+                    channels: range.channels,
+                    format: range.format,
                 });
             }
         }
     }
-    Err(AudioError::UnsupportedFormat)
-}
-
-fn rates_cover(min: &u32, max: &u32, rate: u32) -> bool {
-    *min <= rate && rate <= *max
+    plans.sort_unstable_by_key(|plan| {
+        (
+            plan.rate != SAMPLE_RATE_HZ,
+            plan.rate != entry.default_rate,
+            plan.rate.abs_diff(SAMPLE_RATE_HZ),
+            plan.channels > 2,
+            plan.format != preferred,
+            plan.format,
+            plan.channels,
+            plan.rate,
+        )
+    });
+    plans.dedup();
+    plans
 }
 
 /// Разрешить запрос в список устройств.
@@ -314,18 +316,35 @@ mod tests {
         assert_eq!(plan.format, WireFormat::I16);
     }
 
-    /// Частоты устройства не покрывают ни контрактную, ни дефолтную:
-    /// понятная ошибка вместо случайного выбора.
     #[test]
-    fn rates_outside_everything_is_unsupported() {
+    fn use_available_rate_when_default_is_outside_range() {
         let device = DeviceEntry {
             default_rate: 44_100,
             ..entry("a", true, vec![range(WireFormat::I16, 1, 8_000, 16_000)])
         };
-        assert!(matches!(
-            negotiate_input(&device),
-            Err(AudioError::UnsupportedFormat)
-        ));
+        assert_eq!(negotiate_input(&device).unwrap().rate, 16_000);
+    }
+
+    #[test]
+    fn plans_keep_default_as_fallback_and_ignore_invalid_ranges() {
+        let device = DeviceEntry {
+            default_rate: 44_100,
+            ..entry(
+                "a",
+                true,
+                vec![
+                    range(WireFormat::I16, 0, 48_000, 48_000),
+                    range(WireFormat::I16, 1, 48_000, 16_000),
+                    range(WireFormat::I16, 1, 0, 0),
+                    range(WireFormat::I32, 6, 44_100, 96_000),
+                    range(WireFormat::I32, 6, 44_100, 44_100),
+                ],
+            )
+        };
+        let plans = stream_plans(&device, WireFormat::F32);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].rate, 48_000);
+        assert_eq!(plans[1].rate, 44_100);
     }
 
     /// System: дефолтное устройство; без дефолта — первое (детерминированно).

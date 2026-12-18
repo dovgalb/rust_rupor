@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+ "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>rast_rupor_client</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.rast.rupor.client</string>
+    <key>CFBundleName</key>
+    <string>Rupor</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Приложение использует микрофон для голосовых комнат.</string>
+</dict>
+</plist>

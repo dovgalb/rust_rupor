@@ -1,0 +1,94 @@
+# Релиз с бинарниками клиента: при пуше тега v* (например, v0.1.0)
+# или вручную через Actions → Run workflow.
+#
+# Что собирается:
+#   - Windows x64: rast_rupor_client.exe в zip-архиве;
+#   - macOS arm64: .app-пакет с Info.plist (описание микрофона,
+#     см. README.md) в zip-архиве.
+#
+# Итог: GitHub Release с прикреплёнными архивами — пользователи
+# скачивают их со страницы Releases репозитория.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза (например, v0.1.0); будет создан, если отсутствует"
+        required: true
+
+jobs:
+  build-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: rupor-client-windows-x64
+          - os: macos-latest
+            artifact: rupor-client-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Кэш cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Крейт opus собирает libopus через CMake (на раннерах уже есть).
+      - name: Сборка клиента
+        run: cargo build --release --locked -p rast_rupor_client
+
+      - name: Упаковка zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/rast_rupor_client.exe -DestinationPath ${{ matrix.artifact }}.zip
+
+      - name: Сборка .app и упаковка zip (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          app="RuporClient.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp target/release/rast_rupor_client "$app/Contents/MacOS/"
+          cp packaging/macos/Info.plist "$app/Contents/Info.plist"
+          zip -qry ${{ matrix.artifact }}.zip "$app"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.zip
+
+  release:
+    needs: build-client
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Определение тега релиза
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Создание GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: dist/*.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -52,9 +52,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           app="RuporClient.app"
-          mkdir -p "$app/Contents/MacOS"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/rast_rupor_client "$app/Contents/MacOS/"
           cp packaging/macos/Info.plist "$app/Contents/Info.plist"
+          cp packaging/branding/rupor.icns "$app/Contents/Resources/rupor.icns"
           zip -qry ${{ matrix.artifact }}.zip "$app"
 
       - uses: actions/upload-artifact@v4

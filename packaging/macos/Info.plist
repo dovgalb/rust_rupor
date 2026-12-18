@@ -9,6 +9,8 @@
     <string>local.rast.rupor.client</string>
     <key>CFBundleName</key>
     <string>Rupor</string>
+    <key>CFBundleIconFile</key>
+    <string>rupor</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Приложение использует микрофон для голосовых комнат.</string>
 </dict>

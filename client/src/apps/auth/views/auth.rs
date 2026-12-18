@@ -13,7 +13,7 @@
 //! данные для автовхода на этом компьютере; сохранённые адрес и имя
 //! пользователя предзаполняют форму (пароль — никогда).
 
-use eframe::egui::{Key, RichText, Ui};
+use eframe::egui::{Context, Key, RichText, TextureHandle, TextureOptions, Ui, Vec2};
 
 use crate::apps::auth::models::SavedCredentials;
 use crate::infrastructure::state::{ClientSnapshot, UiCommand};
@@ -49,6 +49,9 @@ pub struct AuthView {
     pub(crate) remember: bool,
     /// Ошибка локальной проверки формы (до отправки).
     pub(crate) form_error: Option<String>,
+    /// Текстура логотипа: грузится при первой отрисовке и живёт
+    /// вместе с представлением.
+    logo: Option<TextureHandle>,
 }
 
 impl AuthView {
@@ -75,7 +78,19 @@ impl AuthView {
             show_password: false,
             remember: true,
             form_error: None,
+            logo: None,
         }
+    }
+
+    /// Текстура логотипа: пиксели декодируются один раз на процесс
+    /// (см. [`crate::ui::logo`]), текстура egui грузится один раз
+    /// на экземпляр представления.
+    fn logo_texture(&mut self, ctx: &Context) -> Option<TextureHandle> {
+        if self.logo.is_none() {
+            self.logo = crate::ui::logo::color_image()
+                .map(|img| ctx.load_texture("rupor-logo", img, TextureOptions::LINEAR));
+        }
+        self.logo.clone()
     }
 
     /// Нарисовать экран и вернуть намерение пользователя, если оно
@@ -84,6 +99,11 @@ impl AuthView {
         let mut intent = None;
         column(ui, |ui| {
             ui.add_space(48.0);
+            if let Some(logo) = self.logo_texture(ui.ctx()) {
+                ui.add_space(8.0);
+                ui.image((logo.id(), Vec2::splat(72.0)));
+                ui.add_space(12.0);
+            }
             ui.label(RichText::new("Rupor").size(30.0).strong());
             ui.add_space(2.0);
             ui.label(RichText::new("голосовые комнаты и чаты сообществ").color(theme::TEXT_WEAK));

@@ -43,10 +43,15 @@ pub fn run() -> eframe::Result {
     let container = ClientContainer::spawn(repaint);
     let app = RuporApp::new(container);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(WINDOW_SIZE)
+        .with_min_inner_size(MIN_WINDOW_SIZE);
+    if let Some(icon) = ui::logo::icon_data() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(WINDOW_SIZE)
-            .with_min_inner_size(MIN_WINDOW_SIZE),
+        viewport,
         centered: true,
         ..Default::default()
     };

@@ -29,3 +29,10 @@ chrono = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# Логотип: декодирование PNG на экране входа и иконка окна. Версия уже
+# есть в lock-файле транзитивной зависимостью, новых крейтов не добавляет.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+# Вшивание rupor.ico в Windows-исполняемый файл (см. build.rs).
+winres = "0.1"

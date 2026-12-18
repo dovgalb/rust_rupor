@@ -1,3 +1,5 @@
+<img src="packaging/branding/icon-512.png" alt="Rupor" width="96">
+
 # rast_rupor
 
 MVP голосовых комнат на Rust: сервер и десктопный клиент в одном Cargo workspace.
